@@ -1,0 +1,398 @@
+# ==============================================================================
+# Brownfield Composite Plan & L-Section Generator — Configuration
+# Supports: Doubling (2nd Line), Tripling (3rd Line), Quadrupling (3rd & 4th Line)
+# Standards: RDSO GE:G-1 / IRPWM / IRS SOD (BG)
+# ==============================================================================
+
+project:
+  name: "Brownfield Railway Alignment & L-Section Plan Generator"
+  mode: "brownfield"
+  author: "Railway Design Team"
+
+railway:
+  gauge: "BG"
+  track_type: "double"
+  design_speed: 130
+  goods_speed: 65
+  equil_speed: 100
+  gauge_width_mm: 1676
+  g_value_mm: 1750
+
+alignment:
+  chainage_interval: 25.0
+  start_chainage: 0.0
+  chainage_format: "CH-{km}+{m:03d}"
+  min_points: 2
+  coordinate_precision: 6
+  utm_precision: 3
+  reverse_alignment: false
+
+chainage:
+  interval_m: 25.0
+
+vertical:
+  terrain_type: "plains"
+  ruling_gradient: 0.006667
+  min_gradient: 0.001
+  gradient_compensation_factor: 70.0
+  track_buildup_m: 0.762
+  default_ballast_lift_m: 0.025
+  min_vc_length: 60.0
+  vertical_curve_length_m: 100.0
+
+drawing:
+  plan_scale: 5000.0
+  profile_h_scale: 5000.0
+  profile_v_scale: 500.0
+  max_lsection_length_m: 5000.0
+  generate_complete_profile: false
+  generate_sheet_drawings: true
+  export_pdf: false
+  profile_header_width_mm: 65.0
+  profile_band_height_mm: 18.0
+  profile_elevation_grid_interval_m: 5.0
+  font_name: "arial.ttf"
+  font_width_factor: 1.0
+
+s3:
+  enabled: true
+  region_name: "ap-south-1"
+  default_bucket: ""
+  download_timeout_s: 300
+  upload_outputs_to_s3: false
+
+dtm_settings:
+  datum_margin_m: 5.0
+  datum_round_m: 10.0
+
+brownfield:
+  # Required KML counts per scope (strictly enforced — no silent offset guessing)
+  scopes:
+    doubling:
+      label: "2nd Line (Doubling)"
+      required_existing_kmls: 1
+      required_proposed_kmls: 1
+      default_track_spacing_m: 5.30
+    tripling:
+      label: "3rd Line (Tripling)"
+      required_existing_kmls: 2
+      required_proposed_kmls: 1
+      default_track_spacing_m: 5.30
+    third_line:
+      label: "3rd Line (Tripling)"
+      required_existing_kmls: 2
+      required_proposed_kmls: 1
+      default_track_spacing_m: 5.30
+    quadrupling:
+      label: "3rd & 4th Line (Quadrupling)"
+      required_existing_kmls: 2
+      required_proposed_kmls: 2
+      default_track_spacing_m: 5.30
+    fourth_line:
+      label: "3rd & 4th Line (Quadrupling)"
+      required_existing_kmls: 2
+      required_proposed_kmls: 2
+      default_track_spacing_m: 6.00
+
+  # Plan View track layers & ACI colors (1=Red, 3=Green, 4=Cyan, 6=Magenta, 7=White)
+  track_styles:
+    existing_up:
+      layer: "EXISTING_TRACK_UP"
+      color: 7
+      lineweight: 30
+      linetype: "Continuous"
+      label: "EXG. UP LINE"
+    existing_dn:
+      layer: "EXISTING_TRACK_DN"
+      color: 7
+      lineweight: 30
+      linetype: "DASHED"
+      label: "EXG. DN LINE"
+    existing_single:
+      layer: "EXISTING_TRACK"
+      color: 7
+      lineweight: 30
+      linetype: "Continuous"
+      label: "EXG. LINE"
+    proposed_2nd:
+      layer: "ALIGNMENT"
+      color: 1
+      lineweight: 35
+      linetype: "Continuous"
+      label: "PROP. 2ND LINE"
+    proposed_3rd:
+      layer: "ALIGNMENT"
+      color: 1
+      lineweight: 35
+      linetype: "Continuous"
+      label: "PROP. 3RD LINE"
+    proposed_4th:
+      layer: "PROPOSED_4TH_TRACK"
+      color: 6
+      lineweight: 35
+      linetype: "Continuous"
+      label: "PROP. 4TH LINE"
+
+  # Profile View curve/level styles
+  profile_styles:
+    egl_color: 3
+    erl_color: 7
+    efl_color: 8
+    pfl_3rd_color: 1
+    prl_3rd_color: 1
+    pfl_4th_color: 6
+    prl_4th_color: 6
+
+  # Default Brownfield L-Section data bands per scope
+  default_bands_doubling:
+    - key: "diff_prl_erl_m"
+      label: "Diff. Between Rail Levels (PRL - ERL)"
+      height_mm: 18.0
+      header_color: 1
+      value_color: 1
+      format: "signed"
+    - key: "cut_fill_m"
+      label: "Height of (+) Bank / (-) Cutting"
+      height_mm: 18.0
+      header_color: 1
+      value_color: 1
+      format: "signed"
+    - key: "existing_rail_level_m"
+      label: "Rail Level of Existing Track (M)"
+      height_mm: 18.0
+      header_color: 7
+      value_color: 7
+      format: "elevation"
+    - key: "existing_formation_level_m"
+      label: "Formation Level of Existing Track (M)"
+      height_mm: 18.0
+      header_color: 7
+      value_color: 7
+      format: "elevation"
+    - key: "proposed_rail_level_m"
+      label: "Proposed Rail Level of 2nd Line (M)"
+      height_mm: 18.0
+      header_color: 1
+      value_color: 1
+      format: "elevation"
+    - key: "formation_level_m"
+      label: "Proposed Formation Level of 2nd Line (M)"
+      height_mm: 18.0
+      header_color: 1
+      value_color: 1
+      format: "elevation"
+    - key: "elevation_m"
+      label: "Ground Level (M)"
+      height_mm: 18.0
+      header_color: 7
+      value_color: 7
+      format: "elevation"
+    - key: "chainage_m"
+      label: "Chainage (Km)"
+      height_mm: 18.0
+      header_color: 7
+      value_color: 7
+      format: "chainage"
+
+  default_bands_quadrupling:
+    - key: "diff_prl_erl_m"
+      label: "Diff. Rail Level 3rd Line (PRL3 - ERL)"
+      height_mm: 16.0
+      header_color: 1
+      value_color: 1
+      format: "signed"
+    - key: "diff_prl_erl_4th_m"
+      label: "Diff. Rail Level 4th Line (PRL4 - ERL)"
+      height_mm: 16.0
+      header_color: 6
+      value_color: 6
+      format: "signed"
+    - key: "cut_fill_m"
+      label: "Bank (+) / Cutting (-) 3rd Line"
+      height_mm: 16.0
+      header_color: 1
+      value_color: 1
+      format: "signed"
+    - key: "cut_fill_4th_m"
+      label: "Bank (+) / Cutting (-) 4th Line"
+      height_mm: 16.0
+      header_color: 6
+      value_color: 6
+      format: "signed"
+    - key: "erl_up_m"
+      label: "Existing UP Line Rail Level (M)"
+      height_mm: 16.0
+      header_color: 7
+      value_color: 7
+      format: "elevation"
+    - key: "erl_dn_m"
+      label: "Existing DN Line Rail Level (M)"
+      height_mm: 16.0
+      header_color: 7
+      value_color: 7
+      format: "elevation"
+    - key: "prl_3rd_m"
+      label: "Proposed 3rd Line Rail Level (M)"
+      height_mm: 16.0
+      header_color: 1
+      value_color: 1
+      format: "elevation"
+    - key: "pfl_3rd_m"
+      label: "Proposed 3rd Line Formation Level (M)"
+      height_mm: 16.0
+      header_color: 1
+      value_color: 1
+      format: "elevation"
+    - key: "prl_4th_m"
+      label: "Proposed 4th Line Rail Level (M)"
+      height_mm: 16.0
+      header_color: 6
+      value_color: 6
+      format: "elevation"
+    - key: "pfl_4th_m"
+      label: "Proposed 4th Line Formation Level (M)"
+      height_mm: 16.0
+      header_color: 6
+      value_color: 6
+      format: "elevation"
+    - key: "chainage_4th_m"
+      label: "4th Line Chainage (Km)"
+      height_mm: 16.0
+      header_color: 6
+      value_color: 6
+      format: "chainage"
+    - key: "elevation_m"
+      label: "Ground Level (M)"
+      height_mm: 16.0
+      header_color: 7
+      value_color: 7
+      format: "elevation"
+    - key: "chainage_m"
+      label: "3rd Line / Master Chainage (Km)"
+      height_mm: 16.0
+      header_color: 7
+      value_color: 7
+      format: "chainage"
+
+greenfield_db:
+  database_url_env: "DATABASE_URL"
+  connect_timeout_s: 10
+  soft_delete_sheets: true
+  buildup_tolerance_m: 0.005
+  cut_fill_tolerance_m: 0.02
+  default_version_status: "GENERATED"
+  band_value_aliases:
+    elevation_m:
+      - "egl"
+      - "ogl"
+      - "ground_level"
+      - "ground_level_m"
+      - "elevation_m"
+      - "ground_line"
+      - "existing_ground_level"
+    formation_level_m:
+      - "pfl"
+      - "pfl_3rd"
+      - "pfl_3rd_m"
+      - "formation_level"
+      - "formation_level_m"
+      - "proposed_formation_level"
+      - "proposed_formation"
+      - "fl"
+    proposed_rail_level_m:
+      - "prl"
+      - "prl_3rd"
+      - "prl_3rd_m"
+      - "proposed_rail_level"
+      - "proposed_rail_level_m"
+      - "proposed_rail"
+      - "prop_rail_level"
+      - "rl"
+    existing_formation_level_m:
+      - "efl"
+      - "efl_up"
+      - "efl_up_m"
+      - "existing_formation_level"
+      - "existing_formation_level_m"
+      - "ex_formation_level"
+    existing_rail_level_m:
+      - "erl"
+      - "erl_up"
+      - "erl_up_m"
+      - "existing_rail_level"
+      - "existing_rail_level_m"
+      - "ex_rail_level"
+    erl_up_m:
+      - "erl_up"
+      - "erl_up_m"
+      - "existing_up_rail_level"
+      - "erl"
+      - "existing_rail_level"
+    erl_dn_m:
+      - "erl_dn"
+      - "erl_dn_m"
+      - "existing_dn_rail_level"
+    efl_up_m:
+      - "efl_up"
+      - "efl_up_m"
+      - "existing_up_formation_level"
+      - "efl"
+      - "existing_formation_level"
+    efl_dn_m:
+      - "efl_dn"
+      - "efl_dn_m"
+      - "existing_dn_formation_level"
+    prl_3rd_m:
+      - "prl_3rd"
+      - "prl_3rd_m"
+      - "proposed_rail_3rd"
+      - "prl"
+      - "proposed_rail"
+    pfl_3rd_m:
+      - "pfl_3rd"
+      - "pfl_3rd_m"
+      - "proposed_formation_3rd"
+      - "pfl"
+      - "proposed_formation"
+    prl_4th_m:
+      - "prl_4th"
+      - "prl_4th_m"
+      - "proposed_rail_4th"
+    pfl_4th_m:
+      - "pfl_4th"
+      - "pfl_4th_m"
+      - "proposed_formation_4th"
+    chainage_4th_m:
+      - "chainage_4th"
+      - "chainage_4th_m"
+      - "ch_4th"
+    cut_fill_m:
+      - "cut_fill"
+      - "cut_fill_m"
+      - "cut_fill_3rd_m"
+      - "bank_cutting"
+      - "bank_cut"
+      - "height_bank_cutting"
+    cut_fill_4th_m:
+      - "cut_fill_4th"
+      - "cut_fill_4th_m"
+      - "bank_cutting_4th"
+    diff_rail_level_m:
+      - "diff_rail_level"
+      - "diff_rail_level_m"
+      - "diff_prl_erl"
+      - "diff_prl_erl_m"
+    diff_prl_erl_4th_m:
+      - "diff_prl_erl_4th"
+      - "diff_prl_erl_4th_m"
+      - "diff_rail_level_4th_m"
+    easting_m:
+      - "easting"
+      - "easting_m"
+      - "g_easting_m"
+      - "x"
+    northing_m:
+      - "northing"
+      - "northing_m"
+      - "g_northing_m"
+      - "y"

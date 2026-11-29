@@ -452,6 +452,7 @@ class CompositeDrawer:
         topo_res: Optional[Any] = None,
         bridge_df: Optional[Any] = None,
         output_prefix: str = "composite_plan_profile",
+        brownfield_tracks: Optional[Any] = None,
     ) -> CompositeResult:
         """Generate official Indian Railways Composite Plan & L-Section DXF drawings
         by coordinating PlanDrawer for top half and LSectionDrawer for bottom half.
@@ -670,6 +671,28 @@ class CompositeDrawer:
                     topo_res=topo_res,
                     epsg_code=align_epsg,
                 )
+
+                # ── 2b. Render Brownfield Multi-Track Plan & Profile Overlays ──
+                if brownfield_tracks is not None or any(
+                    col in sheet_prof_df.columns for col in ("erl_dn_m", "prl_4th_m", "pfl_4th_m")
+                ):
+                    self._draw_brownfield_overlays(
+                        doc=doc,
+                        msp=msp,
+                        align_res=align_res,
+                        brownfield_tracks=brownfield_tracks,
+                        sheet_prof_df=sheet_prof_df,
+                        start_ch=start_ch,
+                        end_ch=end_ch,
+                        origin_x=origin_x,
+                        draw_len_mm=draw_len_mm,
+                        profile_origin_y=profile_origin_y,
+                        profile_top_y=profile_top_y,
+                        datum_elev=datum_elev,
+                        plan_origin_y=plan_origin_y,
+                        plan_bot_y=plan_bot_y,
+                        plan_top_y=plan_top_y,
+                    )
 
                 # ── 3. Render Standard 153mm Right Sidebar Panel ──
                 if not self.config.get("drawing", {}).get("preview_skip_sidebar", False):
@@ -1026,7 +1049,11 @@ class CompositeDrawer:
                 ).set_placement((bx0 + 2.0, curr_y), align=TextEntityAlignment.TOP_LEFT)
                 curr_y -= line_step
 
-    def generate_from_inputs(self, output_prefix: str = "composite_plan_profile") -> dict[str, Any]:
+    def generate_from_inputs(
+        self,
+        output_prefix: str = "composite_plan_profile",
+        brownfield_tracks: Optional[Any] = None,
+    ) -> dict[str, Any]:
         """Run the complete end-to-end Railway ESP pipeline to generate Composite DXF sheets."""
         from modules.read_kml import KMLReader
         from modules.generate_chainage import ChainageGenerator
@@ -1182,6 +1209,7 @@ class CompositeDrawer:
             topo_res=topo_result,
             bridge_df=bridge_df,
             output_prefix=output_prefix,
+            brownfield_tracks=brownfield_tracks,
         )
 
         self.logger.info("========================================================")
@@ -1213,6 +1241,130 @@ class CompositeDrawer:
             "topo_result": topo_result,
             "validation_result": val_result,
         }
+
+    def _draw_brownfield_overlays(
+        self,
+        doc: Any,
+        msp: Any,
+        align_res: Any,
+        brownfield_tracks: Optional[Any],
+        sheet_prof_df: pd.DataFrame,
+        start_ch: float,
+        end_ch: float,
+        origin_x: float,
+        draw_len_mm: float,
+        profile_origin_y: float,
+        profile_top_y: float,
+        datum_elev: float,
+        plan_origin_y: float,
+        plan_bot_y: float,
+        plan_top_y: float,
+    ) -> None:
+        """Render multi-track Brownfield Plan lines and 4th-line / dual-existing profile curves."""
+        bf_cfg = self.config.get("brownfield", {})
+        styles_cfg = bf_cfg.get("track_styles", {})
+        prof_styles = bf_cfg.get("profile_styles", {})
+
+        # Ensure custom brownfield layers exist
+        for style in styles_cfg.values():
+            if not isinstance(style, dict):
+                continue
+            lname = str(style.get("layer", ""))
+            if lname and lname not in doc.layers:
+                doc.layers.add(
+                    name=lname,
+                    color=int(style.get("color", self.COL_WHITE)),
+                    lineweight=int(style.get("lineweight", 25)),
+                    linetype=str(style.get("linetype", "Continuous")),
+                )
+
+        # 1. Profile overlays (Existing DN, Proposed 4th Line PFL/PRL)
+        if not sheet_prof_df.empty and "chainage_m" in sheet_prof_df.columns and self.h_scale > 0 and self.v_scale > 0:
+            ch_vals = sheet_prof_df["chainage_m"].to_numpy(dtype=float)
+            x_scale = 1000.0 / float(self.h_scale)
+            y_scale = 1000.0 / float(self.v_scale)
+            extra_series = [
+                ("erl_dn_m", "PROFILE_ERL", int(prof_styles.get("erl_color", 7)), 20),
+                ("pfl_4th_m", "PROPOSED_4TH_TRACK", int(prof_styles.get("pfl_4th_color", 6)), 30),
+                ("prl_4th_m", "PROPOSED_4TH_TRACK", int(prof_styles.get("prl_4th_color", 6)), 20),
+            ]
+            for col_name, layer_name, col_aci, lw in extra_series:
+                if col_name not in sheet_prof_df.columns:
+                    continue
+                vals = pd.to_numeric(sheet_prof_df[col_name], errors="coerce").to_numpy(dtype=float)
+                pts: list[tuple[float, float]] = []
+                for ch_m, elev_m in zip(ch_vals, vals):
+                    if not math.isfinite(elev_m):
+                        if len(pts) >= 2:
+                            msp.add_lwpolyline(pts, dxfattribs={"layer": layer_name, "color": col_aci, "lineweight": lw})
+                        pts = []
+                        continue
+                    sx = origin_x + (ch_m - start_ch) * x_scale
+                    sy = profile_origin_y + (elev_m - datum_elev) * y_scale
+                    sy = min(max(sy, profile_origin_y), profile_top_y)
+                    pts.append((sx, sy))
+                if len(pts) >= 2:
+                    msp.add_lwpolyline(pts, dxfattribs={"layer": layer_name, "color": col_aci, "lineweight": lw})
+
+        # 2. Plan View multi-track overlays (Existing UP/DN + Proposed 4th line)
+        if brownfield_tracks is None:
+            return
+        ref_line = getattr(align_res, "alignment_line", None) or getattr(align_res, "line_utm", None)
+        if ref_line is None or ref_line.length <= 0.0:
+            return
+
+        p0 = ref_line.interpolate(max(0.0, float(start_ch)))
+        p1 = ref_line.interpolate(min(ref_line.length, float(end_ch)))
+        theta = math.atan2(p1.y - p0.y, p1.x - p0.x)
+        cos_t, sin_t = math.cos(-theta), math.sin(-theta)
+        plan_scale = float(self.config.get("drawing", {}).get("plan_scale", self.h_scale))
+        scale_mm = 1000.0 / plan_scale if plan_scale > 0 else 0.2
+
+        def _to_paper(gx: float, gy: float) -> tuple[float, float]:
+            dx, dy = gx - p0.x, gy - p0.y
+            rx = dx * cos_t - dy * sin_t
+            ry = dx * sin_t + dy * cos_t
+            return origin_x + rx * scale_mm, plan_origin_y + ry * scale_mm
+
+        extra_tracks = list(getattr(brownfield_tracks, "existing_tracks", [])) + list(
+            getattr(brownfield_tracks, "proposed_tracks", [])[1:]
+        )
+        for track in extra_tracks:
+            t_line = getattr(track.alignment, "alignment_line", None) or getattr(track.alignment, "line_utm", None)
+            if t_line is not None and t_line.length > 0.0:
+                step_m = 25.0
+                dists = list(np.arange(0.0, t_line.length, step_m)) + [t_line.length]
+                coords = [(t_line.interpolate(float(d)).x, t_line.interpolate(float(d)).y) for d in dists]
+            else:
+                coords = list(getattr(track.alignment, "utm_coords", []))
+            if len(coords) < 2:
+                continue
+            paper_pts = [_to_paper(float(pt[0]), float(pt[1])) for pt in coords]
+            clipped = [
+                (px, py)
+                for px, py in paper_pts
+                if (origin_x - 5.0) <= px <= (origin_x + draw_len_mm + 5.0)
+                and (plan_bot_y + 1.0) <= py <= (plan_top_y - 1.0)
+            ]
+            if len(clipped) >= 2:
+                msp.add_lwpolyline(
+                    clipped,
+                    dxfattribs={
+                        "layer": track.layer,
+                        "color": track.color,
+                        "lineweight": track.lineweight,
+                    },
+                )
+                mid_pt = clipped[len(clipped) // 2]
+                msp.add_text(
+                    track.label,
+                    dxfattribs={
+                        "height": 2.2,
+                        "layer": track.layer,
+                        "style": "ESP_STYLE",
+                        "color": track.color,
+                    },
+                ).set_placement((mid_pt[0], mid_pt[1] + 2.5), align=TextEntityAlignment.BOTTOM_CENTER)
 
 
 if __name__ == "__main__":

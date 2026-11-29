@@ -407,6 +407,30 @@ class LSectionKafkaService:
         logger.info("S3 upload successful: %s", s3_url)
         return s3_url
 
+    def _detect_line_type(self, version_id: str) -> str:
+        """Query PostgreSQL to determine project lineType (GREENFIELD vs BROWNFIELD)."""
+        try:
+            with self._get_db_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT p."lineType"
+                        FROM public.lsection_versions v
+                        INNER JOIN public.project_lsections pl ON pl.id = v."lsectionId"
+                        INNER JOIN public.projects p ON p.id = pl."projectId"
+                        WHERE v.id = %s
+                        LIMIT 1;
+                        """,
+                        (str(version_id),),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        val = row["lineType"] if isinstance(row, dict) else row[0]
+                        return str(val or "GREENFIELD").strip().upper()
+        except Exception as exc:
+            logger.warning("Could not detect lineType for versionId=%s (%s); defaulting to GREENFIELD.", version_id, exc)
+        return "GREENFIELD"
+
     def process_request(self, payload: dict[str, Any]) -> None:
         """Process incoming request: Query DB -> Render Complete Composite DXF -> Upload -> Emit Response."""
         version_id = (
@@ -431,9 +455,6 @@ class LSectionKafkaService:
         )
 
         try:
-            from greenfield.greenfield_models import GreenfieldCompositeGenerateRequest
-            from greenfield.greenfield_router import _execute_greenfield_composite_job
-
             template_id = (
                 payload.get("templateId")
                 or payload.get("template_id")
@@ -447,19 +468,49 @@ class LSectionKafkaService:
                 or payload.get("custom_bands")
             )
 
-            req = GreenfieldCompositeGenerateRequest(
-                version_id=str(version_id),
-                template_id=template_id,
-                template=template_obj,
-                custom_bands=custom_bands,
-                s3_output_bucket=self.s3_bucket,
-                generate_sheet_drawings=True,
-                export_pdf=False,
-            )
-            job_id = f"kafka_{uuid.uuid4().hex[:12]}"
+            line_type = str(payload.get("lineType") or payload.get("line_type") or "").strip().upper()
+            if not line_type:
+                line_type = self._detect_line_type(str(version_id))
 
-            logger.info("Running Composite Plan & Profile engine for Job %s...", job_id)
-            sheet_items = _execute_greenfield_composite_job(req, job_id, request=None)
+            job_id = f"kafka_{uuid.uuid4().hex[:12]}"
+            if line_type in ("BROWNFIELD", "GAUGE_CONVERSION"):
+                from brownfield.brownfield_models import (
+                    BrownfieldCompositeGenerateRequest,
+                    BrownfieldScope,
+                )
+                from brownfield.brownfield_router import _execute_brownfield_composite_job
+
+                raw_scope = payload.get("brownfieldScope") or payload.get("brownfield_scope")
+                bf_req = BrownfieldCompositeGenerateRequest(
+                    version_id=str(version_id),
+                    brownfield_scope=BrownfieldScope.normalize(raw_scope) if raw_scope else None,
+                    existing_kml_urls=list(payload.get("existingKmlUrls") or payload.get("existing_kml_urls") or []),
+                    proposed_kml_urls=list(payload.get("proposedKmlUrls") or payload.get("proposed_kml_urls") or []),
+                    track_kmls=list(payload.get("trackKmls") or payload.get("track_kmls") or []),
+                    template_id=template_id,
+                    template=template_obj,
+                    custom_bands=custom_bands,
+                    s3_output_bucket=self.s3_bucket,
+                    generate_sheet_drawings=True,
+                    export_pdf=False,
+                )
+                logger.info("Running Brownfield Composite engine (%s) for Job %s...", line_type, job_id)
+                sheet_items = _execute_brownfield_composite_job(bf_req, job_id, request=None)
+            else:
+                from greenfield.greenfield_models import GreenfieldCompositeGenerateRequest
+                from greenfield.greenfield_router import _execute_greenfield_composite_job
+
+                req = GreenfieldCompositeGenerateRequest(
+                    version_id=str(version_id),
+                    template_id=template_id,
+                    template=template_obj,
+                    custom_bands=custom_bands,
+                    s3_output_bucket=self.s3_bucket,
+                    generate_sheet_drawings=True,
+                    export_pdf=False,
+                )
+                logger.info("Running Greenfield Composite Plan & Profile engine for Job %s...", job_id)
+                sheet_items = _execute_greenfield_composite_job(req, job_id, request=None)
 
             generated_sheets: list[dict[str, Any]] = []
             for item in sheet_items:

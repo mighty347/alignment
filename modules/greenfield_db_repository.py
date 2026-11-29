@@ -88,6 +88,7 @@ class GreenfieldVersionMeta:
     alignment_kml_url: Optional[str] = None
     topo_kml_url: Optional[str] = None
     dxf_url: Optional[str] = None
+    notes: Optional[str] = None
 
 
 @dataclass
@@ -298,6 +299,8 @@ def _build_gradients_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
     """Convert lsection_gradients SQL rows into VerticalAlignment DataFrame."""
     columns = [
         "seg_no",
+        "track_type",
+        "track_name",
         "start_chainage_m",
         "end_chainage_m",
         "length_m",
@@ -322,6 +325,8 @@ def _build_gradients_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
         records.append({
             "seg_no": int(item.get("segNo", 0)),
+            "track_type": str(item.get("trackType") or "PROPOSED").strip().upper(),
+            "track_name": str(item.get("trackName") or "Proposed Line").strip(),
             "start_chainage_m": start_ch,
             "end_chainage_m": end_ch,
             "length_m": length_m,
@@ -589,6 +594,7 @@ class GreenfieldDBRepository:
                 v."alignmentKmlUrl"   AS alignment_kml_url,
                 v."topoKmlUrl"        AS topo_kml_url,
                 v."dxfUrl"            AS dxf_url,
+                v.notes               AS version_notes,
                 pl."startChainage"    AS start_chainage,
                 pl."endChainage"      AS end_chainage,
                 p.id                  AS project_id,
@@ -645,6 +651,7 @@ class GreenfieldDBRepository:
             alignment_kml_url=row.get("alignment_kml_url"),
             topo_kml_url=row.get("topo_kml_url"),
             dxf_url=row.get("dxf_url"),
+            notes=row.get("version_notes"),
         )
         return project_meta, version_meta
 
@@ -680,6 +687,7 @@ class GreenfieldDBRepository:
         """Fetch vertical gradient segments from lsection_gradients."""
         sql = """
             SELECT
+                "trackType", "trackName",
                 "segNo", "startChainage", "endChainage", "lengthM",
                 "slopeRatio", direction, "startRl", "endRl",
                 "vpiChainage", "vpiElevation", "vcLength"

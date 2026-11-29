@@ -29,6 +29,10 @@ from greenfield.greenfield_router import (
     OUTPUTS_DIR as GREENFIELD_OUTPUTS_DIR,
     router as greenfield_router,
 )
+from brownfield.brownfield_router import (
+    OUTPUTS_DIR as BROWNFIELD_OUTPUTS_DIR,
+    router as brownfield_router,
+)
 
 logger = get_logger("AlignmentService")
 
@@ -81,14 +85,17 @@ app.add_middleware(
     expose_headers=["*"],
 )
 
-# Mount Greenfield generated outputs (DXF/PDF downloads)
+# Mount Greenfield & Brownfield generated outputs (DXF/PDF downloads)
 GREENFIELD_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/outputs", StaticFiles(directory=GREENFIELD_OUTPUTS_DIR), name="outputs")
+BROWNFIELD_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/brownfield-outputs", StaticFiles(directory=BROWNFIELD_OUTPUTS_DIR), name="brownfield_outputs")
 
-# Register Alignment, Vertical Formation, DTM & Greenfield Composite Routes
+# Register Alignment, Vertical Formation, DTM, Greenfield & Brownfield Composite Routes
 app.include_router(alignment_router)
 app.include_router(vertical_router)
 app.include_router(greenfield_router)
+app.include_router(brownfield_router)
 
 
 @app.on_event("startup")
@@ -130,6 +137,10 @@ def root():
             "POST /api/v1/greenfield/composite/generate",
             "GET  /api/v1/greenfield/composite/jobs/{job_id}",
             "GET  /api/v1/greenfield/composite/jobs/{job_id}/stream",
+            "GET  /api/v1/brownfield/composite/preview/{version_id}",
+            "POST /api/v1/brownfield/composite/generate",
+            "GET  /api/v1/brownfield/composite/jobs/{job_id}",
+            "GET  /api/v1/brownfield/composite/jobs/{job_id}/stream",
         ],
         "docs": "/docs",
     }

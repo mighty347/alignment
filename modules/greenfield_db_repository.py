@@ -16,7 +16,7 @@ LSectionDrawer, HorizontalGeometry, and VerticalAlignment:
         lsections, hydrology, bridge_metadata (replaces Bridge List Excel)
     Write:
       - lsection_sheets        (persists generated multi-sheet DXF/PDF metadata)
-      - lsection_versions      (updates master dxfUrl, status, updatedAt)
+      - lsection_versions      (updates status, updatedAt, updatedBy)
 
 Standards: RDSO GE:G-1 / IRPWM / Indian Railways SOD (BG)
 """
@@ -913,13 +913,12 @@ class GreenfieldDBRepository:
                             """
                             UPDATE public.lsection_versions
                             SET status = %s,
-                                "dxfUrl" = COALESCE(%s, "dxfUrl"),
                                 "updatedAt" = CURRENT_TIMESTAMP,
                                 "updatedBy" = COALESCE(%s, "updatedBy")
                             WHERE id = %s
                               AND "auditStatus" = 'ACTIVE'
                             """,
-                            (target_status, master_dxf_url, clean_user_id, clean_version_id),
+                            (target_status, clean_user_id, clean_version_id),
                         )
 
                     conn.commit()

@@ -10,6 +10,7 @@ event to 'dtm-ingestion-response'.
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import os
 import tempfile
@@ -74,6 +75,9 @@ class DtmKafkaService:
         self.producer: Optional[Any] = None
         self.consumer: Optional[Any] = None
         self.consumer_thread: Optional[threading.Thread] = None
+        self.max_workers = max(1, int(os.getenv("DTM_KAFKA_MAX_WORKERS", "2")))
+        self.max_poll_interval_ms = int(os.getenv("KAFKA_MAX_POLL_INTERVAL_MS", "1800000"))
+        self._executor: Optional[ThreadPoolExecutor] = None
         self.running = False
 
         logger.info(
@@ -118,15 +122,22 @@ class DtmKafkaService:
         except Exception as exc:
             logger.exception("Failed to initialize DTM Kafka Producer: %s", exc)
 
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="dtm_worker")
         self.running = True
         self.consumer_thread = threading.Thread(target=self._run_consumer, daemon=True)
         self.consumer_thread.start()
-        logger.info("DTM Kafka Consumer thread started.")
+        logger.info("DTM Kafka Consumer thread started (max_workers=%d).", self.max_workers)
 
     def stop(self) -> None:
-        """Stop Kafka consumer and flush producer."""
+        """Stop Kafka consumer, worker pool, and flush producer."""
         logger.info("Stopping DtmKafkaService...")
         self.running = False
+        if self._executor:
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.warning("Error shutting down DTM worker pool: %s", exc)
+            self._executor = None
         if self.consumer:
             try:
                 self.consumer.close()
@@ -139,13 +150,45 @@ class DtmKafkaService:
                 logger.warning("Error flushing DTM Kafka producer: %s", exc)
         logger.info("DtmKafkaService stopped.")
 
+    def _drain_completed_futures(
+        self,
+        in_flight: list[tuple[Future[Any], Any]],
+        paused: bool,
+    ) -> tuple[list[tuple[Future[Any], Any]], bool]:
+        """Commit offsets for finished worker futures and resume paused partitions when capacity frees."""
+        still_running: list[tuple[Future[Any], Any]] = []
+        for fut, msg in in_flight:
+            if not fut.done():
+                still_running.append((fut, msg))
+                continue
+            try:
+                fut.result()
+            except Exception as exc:
+                logger.exception("Failed to process DEM Kafka message: %s", exc)
+            if self.consumer is not None and msg is not None:
+                try:
+                    self.consumer.commit(message=msg, asynchronous=False)
+                except Exception as commit_exc:
+                    logger.warning("Failed to commit DEM Kafka offset: %s", commit_exc)
+
+        if paused and len(still_running) < self.max_workers and self.consumer is not None:
+            try:
+                assignments = self.consumer.assignment()
+                if assignments:
+                    self.consumer.resume(assignments)
+                paused = False
+            except Exception as resume_exc:
+                logger.warning("Failed to resume DTM Kafka partitions: %s", resume_exc)
+        return still_running, paused
+
     def _run_consumer(self) -> None:
-        """Consumer polling loop."""
+        """Non-blocking consumer polling loop dispatching DEM jobs to a worker pool."""
         conf = self._get_common_kafka_config()
         conf.update({
             "group.id": self.group_id,
             "auto.offset.reset": "earliest",
-            "enable.auto.commit": True,
+            "enable.auto.commit": False,
+            "max.poll.interval.ms": self.max_poll_interval_ms,
         })
 
         try:
@@ -157,8 +200,19 @@ class DtmKafkaService:
             self.running = False
             return
 
+        in_flight: list[tuple[Future[Any], Any]] = []
+        paused = False
+
         while self.running:
             try:
+                in_flight, paused = self._drain_completed_futures(in_flight, paused)
+
+                if len(in_flight) >= self.max_workers and not paused:
+                    assignments = self.consumer.assignment()
+                    if assignments:
+                        self.consumer.pause(assignments)
+                        paused = True
+
                 msg = self.consumer.poll(timeout=1.0)
                 if msg is None:
                     continue
@@ -172,9 +226,15 @@ class DtmKafkaService:
                 logger.info("Received DEM ingestion request: %s", raw_val)
                 try:
                     payload = json.loads(raw_val)
-                    self.process_request(payload)
-                except Exception as exc:
-                    logger.exception("Failed to process DEM Kafka message: %s", exc)
+                except Exception as parse_exc:
+                    logger.exception("Invalid JSON in DEM Kafka message: %s", parse_exc)
+                    self.consumer.commit(message=msg, asynchronous=False)
+                    continue
+
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="dtm_worker")
+                fut = self._executor.submit(self.process_request, payload)
+                in_flight.append((fut, msg))
             except Exception as exc:
                 if self.running:
                     logger.exception("Unexpected error in DTM Kafka poll loop: %s", exc)

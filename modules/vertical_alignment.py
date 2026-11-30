@@ -789,7 +789,15 @@ class VerticalAlignment:
             rename_map[erl_key] = "_erl"
         if cut_fill_key and cut_fill_key in df_survey.columns:
             rename_map[cut_fill_key] = "_cut_fill"
+        target_collisions = [
+            col for col in rename_map.values()
+            if col in df_survey.columns and col not in rename_map
+        ]
+        if target_collisions:
+            df_survey = df_survey.drop(columns=target_collisions)
         df_survey = df_survey.rename(columns=rename_map)
+        if df_survey.columns.duplicated().any():
+            df_survey = df_survey.loc[:, ~df_survey.columns.duplicated(keep="last")]
         return df_profile, df_survey
 
     # =========================================================================
@@ -1583,6 +1591,12 @@ class VerticalAlignment:
         """
         if survey_levels.empty:
             return df_profile
+
+        if survey_levels.columns.duplicated().any():
+            survey_levels = survey_levels.loc[:, ~survey_levels.columns.duplicated(keep="last")]
+
+        if df_profile.index.duplicated().any():
+            df_profile = df_profile.reset_index(drop=True)
 
         survey_clean = survey_levels[survey_levels["chainage_m"].notna()].copy()
         if survey_clean.empty:

@@ -48,8 +48,10 @@ import yaml
 try:
     import psycopg2
     from psycopg2.extras import DictCursor
+    from psycopg2.pool import ThreadedConnectionPool
     HAS_PSYCOPG2 = True
 except ImportError:
+    ThreadedConnectionPool = None  # type: ignore[assignment, misc]
     HAS_PSYCOPG2 = False
 
 try:
@@ -146,28 +148,38 @@ class DTMManager:
         self._interpolator_cache: Dict[str, Tuple[RegularGridInterpolator, tuple, float]] = {}
 
         self._use_postgres = False
+        self._pg_pool: Optional[Any] = None
         if self.db_backend == "postgres":
             if not HAS_PSYCOPG2:
                 logger.warning("psycopg2 is not installed; falling back to SQLite registry.")
             else:
                 try:
-                    with psycopg2.connect(
+                    self._pg_pool = ThreadedConnectionPool(
+                        minconn=1,
+                        maxconn=int(pg_cfg.get("pool_max_conn", 8)),
                         host=self.pg_host,
                         port=self.pg_port,
                         dbname=self.pg_dbname,
                         user=self.pg_user,
                         password=self.pg_password,
                         connect_timeout=3,
-                    ) as test_conn:
+                    )
+                    with self._get_pg_conn():
                         pass
                     self._use_postgres = True
                     logger.info(
-                        "Connected to PostgreSQL database '%s' at %s:%d for DTM storage.",
+                        "Connected to PostgreSQL database '%s' at %s:%d for DTM storage (pooled).",
                         self.pg_dbname,
                         self.pg_host,
                         self.pg_port,
                     )
                 except Exception as pg_err:
+                    if self._pg_pool is not None:
+                        try:
+                            self._pg_pool.closeall()
+                        except Exception:
+                            pass
+                        self._pg_pool = None
                     logger.warning(
                         "Could not connect to PostgreSQL (%s). Falling back to SQLite registry at %s",
                         pg_err,
@@ -183,20 +195,31 @@ class DTMManager:
 
     @contextlib.contextmanager
     def _get_pg_conn(self) -> Generator[Any, None, None]:
-        """Context manager yielding an active PostgreSQL connection."""
+        """Context manager yielding an active PostgreSQL connection (pooled when available)."""
         if not HAS_PSYCOPG2:
             raise RuntimeError("psycopg2 is required for PostgreSQL DTM operations.")
-        conn = psycopg2.connect(
-            host=self.pg_host,
-            port=self.pg_port,
-            dbname=self.pg_dbname,
-            user=self.pg_user,
-            password=self.pg_password,
-        )
+        if self._pg_pool is None:
+            conn = psycopg2.connect(
+                host=self.pg_host,
+                port=self.pg_port,
+                dbname=self.pg_dbname,
+                user=self.pg_user,
+                password=self.pg_password,
+            )
+            try:
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        conn = self._pg_pool.getconn()
         try:
             yield conn
+        except Exception:
+            conn.rollback()
+            raise
         finally:
-            conn.close()
+            self._pg_pool.putconn(conn)
 
     def _init_db(self) -> None:
         """Initialize PostgreSQL/PostGIS spatial metadata registry and raster tables, or SQLite fallback."""
@@ -446,117 +469,109 @@ class DTMManager:
             raise FileNotFoundError(f"DTM dataset file not found: {source_path}")
 
         emit(30, "Reading raster dataset and inspecting CRS...")
-        optimized_path = self.storage_dir / f"{project_id}_optimized.tif"
+        optimized_path = self.storage_dir / f"{project_id}_{job_id}_reprojected.tif"
+        read_path = source_path
 
-        with rasterio.open(str(source_path)) as src:
-            src_crs = src.crs
-            src_epsg = src_crs.to_epsg() if src_crs else None
+        try:
+            with rasterio.open(str(source_path)) as src:
+                src_crs = src.crs
+                src_epsg = src_crs.to_epsg() if src_crs else None
 
-            # Determine target EPSG: caller specified, or source EPSG, or fallback to India UTM Zone 44N (32644)
-            final_epsg = target_epsg or src_epsg or 32644
-            target_crs_str = f"EPSG:{final_epsg}"
+                # Determine target EPSG: caller specified, or source EPSG, or fallback to India UTM Zone 44N (32644)
+                final_epsg = target_epsg or src_epsg or 32644
+                target_crs_str = f"EPSG:{final_epsg}"
 
-            # If src_crs is None (e.g. ASCII Grid .asc), coordinates are assumed to be in target UTM
-            if src_crs is None:
-                needs_reprojection = False
-            else:
-                needs_reprojection = (src_epsg != final_epsg)
+                # If src_crs is None (e.g. ASCII Grid .asc), coordinates are assumed to be in target UTM
+                if src_crs is None:
+                    needs_reprojection = False
+                else:
+                    needs_reprojection = (src_epsg != final_epsg)
 
-            if needs_reprojection:
-                emit(50, f"Reprojecting DTM from {src_crs} to metric {target_crs_str}...")
-                transform, width, height = calculate_default_transform(
-                    src.crs, target_crs_str, src.width, src.height, *src.bounds
-                )
-                kwargs = src.meta.copy()
-                kwargs.update({
-                    "crs": target_crs_str,
-                    "transform": transform,
-                    "width": width,
-                    "height": height,
-                    "driver": "GTiff",
-                    "tiled": True,
-                    "blockxsize": 256,
-                    "blockysize": 256,
-                })
+                if needs_reprojection:
+                    emit(50, f"Reprojecting DTM from {src_crs} to metric {target_crs_str}...")
+                    transform, width, height = calculate_default_transform(
+                        src.crs, target_crs_str, src.width, src.height, *src.bounds
+                    )
+                    kwargs = src.meta.copy()
+                    kwargs.update({
+                        "crs": target_crs_str,
+                        "transform": transform,
+                        "width": width,
+                        "height": height,
+                        "driver": "GTiff",
+                        "tiled": True,
+                        "blockxsize": 256,
+                        "blockysize": 256,
+                    })
 
-                with rasterio.open(str(optimized_path), "w", **kwargs) as dst:
-                    for i in range(1, src.count + 1):
-                        reproject(
-                            source=rasterio.band(src, i),
-                            destination=rasterio.band(dst, i),
-                            src_transform=src.transform,
-                            src_crs=src.crs,
-                            dst_transform=transform,
-                            dst_crs=target_crs_str,
-                            resampling=Resampling.bilinear,
-                        )
-            else:
-                emit(60, "Writing optimized tiled GeoTIFF...")
-                kwargs = src.meta.copy()
-                kwargs.update({
-                    "crs": target_crs_str,
-                    "driver": "GTiff",
-                    "tiled": True,
-                    "blockxsize": 256,
-                    "blockysize": 256,
-                })
-                with rasterio.open(str(optimized_path), "w", **kwargs) as dst:
-                    for _, window in src.block_windows(1):
+                    with rasterio.open(str(optimized_path), "w", **kwargs) as dst:
                         for i in range(1, src.count + 1):
-                            dst.write(src.read(i, window=window), i, window=window)
+                            reproject(
+                                source=rasterio.band(src, i),
+                                destination=rasterio.band(dst, i),
+                                src_transform=src.transform,
+                                src_crs=src.crs,
+                                dst_transform=transform,
+                                dst_crs=target_crs_str,
+                                resampling=Resampling.bilinear,
+                            )
+                    read_path = optimized_path
 
-        emit(80, "Trimming DTM strictly to available elevation data & computing statistics...")
-        with rasterio.open(str(optimized_path)) as opt_src:
-            band_raw = opt_src.read(1).astype(np.float32, copy=False)
-            nodata_clean = float(opt_src.nodata) if opt_src.nodata is not None else -9999.0
-            res_x, res_y = opt_src.res
-            src_transform = opt_src.transform
+            emit(80, "Trimming DTM strictly to available elevation data & computing statistics...")
+            with rasterio.open(str(read_path)) as opt_src:
+                band_raw = opt_src.read(1).astype(np.float32, copy=False)
+                nodata_clean = float(opt_src.nodata) if opt_src.nodata is not None else -9999.0
+                res_x, res_y = opt_src.res
+                src_transform = opt_src.transform
 
-            # Mask valid, available elevation data (exclude NoData, NaN, Inf)
-            valid_mask = (band_raw != nodata_clean) & np.isfinite(band_raw)
+                # Mask valid, available elevation data (exclude NoData, NaN, Inf)
+                valid_mask = (band_raw != nodata_clean) & np.isfinite(band_raw)
 
-            if not np.any(valid_mask):
-                valid_data = np.array([0.0], dtype=np.float32)
-                min_elev, max_elev = 0.0, 0.0
-                band_valid = band_raw
-                final_transform = src_transform
-                width_val = opt_src.width
-                height_val = opt_src.height
-                b_left, b_bottom, b_right, b_top = opt_src.bounds.left, opt_src.bounds.bottom, opt_src.bounds.right, opt_src.bounds.top
-            else:
-                valid_data = band_raw[valid_mask]
-                min_elev = float(np.min(valid_data))
-                max_elev = float(np.max(valid_data))
+                if not np.any(valid_mask):
+                    valid_data = np.array([0.0], dtype=np.float32)
+                    min_elev, max_elev = 0.0, 0.0
+                    band_valid = band_raw
+                    final_transform = src_transform
+                    width_val = opt_src.width
+                    height_val = opt_src.height
+                    b_left, b_bottom, b_right, b_top = opt_src.bounds.left, opt_src.bounds.bottom, opt_src.bounds.right, opt_src.bounds.top
+                else:
+                    valid_data = band_raw[valid_mask]
+                    min_elev = float(np.min(valid_data))
+                    max_elev = float(np.max(valid_data))
 
-                # Crop strictly to the minimal bounding box containing actual available data
-                # Discards all empty outer NoData rows/columns, unmapped regions, and reprojection margins
-                rows = np.any(valid_mask, axis=1)
-                cols = np.any(valid_mask, axis=0)
-                r_min, r_max = int(np.where(rows)[0][0]), int(np.where(rows)[0][-1])
-                c_min, c_max = int(np.where(cols)[0][0]), int(np.where(cols)[0][-1])
+                    # Crop strictly to the minimal bounding box containing actual available data
+                    # Discards all empty outer NoData rows/columns, unmapped regions, and reprojection margins
+                    rows = np.any(valid_mask, axis=1)
+                    cols = np.any(valid_mask, axis=0)
+                    r_min, r_max = int(np.where(rows)[0][0]), int(np.where(rows)[0][-1])
+                    c_min, c_max = int(np.where(cols)[0][0]), int(np.where(cols)[0][-1])
 
-                band_valid = band_raw[r_min : r_max + 1, c_min : c_max + 1]
-                height_val, width_val = band_valid.shape
-                final_transform = (src_transform @ Affine.translation(c_min, r_min)) if hasattr(src_transform, "__matmul__") else (src_transform * Affine.translation(c_min, r_min))
-                b_left, b_bottom, b_right, b_top = rasterio.transform.array_bounds(
-                    height_val, width_val, final_transform
-                )
-
-                trimmed_pixels = (opt_src.width * opt_src.height) - (width_val * height_val)
-                if trimmed_pixels > 0:
-                    logger.info(
-                        "Trimmed DTM for '%s' to available data: %dx%d -> %dx%d (discarded %d unavailable/padding pixels)",
-                        project_id,
-                        opt_src.width,
-                        opt_src.height,
-                        width_val,
-                        height_val,
-                        trimmed_pixels,
+                    band_valid = band_raw[r_min : r_max + 1, c_min : c_max + 1]
+                    height_val, width_val = band_valid.shape
+                    final_transform = (src_transform @ Affine.translation(c_min, r_min)) if hasattr(src_transform, "__matmul__") else (src_transform * Affine.translation(c_min, r_min))
+                    b_left, b_bottom, b_right, b_top = rasterio.transform.array_bounds(
+                        height_val, width_val, final_transform
                     )
 
-            compressed_grid = zlib.compress(band_valid.tobytes())
-            transform_vals = list(final_transform)[:6]
-            del band_raw, valid_mask, valid_data, band_valid
+                    trimmed_pixels = (opt_src.width * opt_src.height) - (width_val * height_val)
+                    if trimmed_pixels > 0:
+                        logger.info(
+                            "Trimmed DTM for '%s' to available data: %dx%d -> %dx%d (discarded %d unavailable/padding pixels)",
+                            project_id,
+                            opt_src.width,
+                            opt_src.height,
+                            width_val,
+                            height_val,
+                            trimmed_pixels,
+                        )
+
+                compressed_grid = zlib.compress(band_valid.tobytes(), level=1)
+                transform_vals = list(final_transform)[:6]
+                del band_raw, valid_mask, valid_data, band_valid
+        finally:
+            if optimized_path.exists():
+                optimized_path.unlink(missing_ok=True)
 
         emit(90, f"Recording DTM into {'PostgreSQL/PostGIS' if self._use_postgres else 'SQLite'} registry...")
 

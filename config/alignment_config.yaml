@@ -23,10 +23,10 @@ curve_standards:
   default_minimum_deflection_deg: 1.0      # Default /detect minimum bend turn angle (deg)
   min_transition_deflection_deg: 0.5  # Below this deflection angle, transition spirals are omitted (simple circular curve)
   max_transition_spiral_ratio: 0.425  # Max deflection angle fraction per transition spiral (ensures circular arc >= 15%)
-  cant_formula_divisor: 127.0         # Metric equilibrium cant divisor (G*V^2 / 127*R)
+  cant_formula_divisor: 127.18023255813954 # Effective metric divisor (1750 / 13.76) matching IR Curve Sheet 13.76*V^2/R; pure 127.0 gives 13.7795
   cant_round_step_mm: 5.0             # IRPWM equilibrium/actual cant rounding increment (mm)
   high_speed_threshold_kmh: 120.0     # Speed threshold dividing rate-of-gain coefficients (km/h)
-  cant_rate_coeff_high_speed: 0.0056  # Transition rate coeff for V >= high_speed_threshold_kmh (55 mm/s)
+  cant_rate_coeff_high_speed: 0.0056  # Transition rate coeff for V >= high_speed_threshold_kmh (55 mm/s); set 0.008 for desirable comfort lengths (120-140m)
   cant_rate_coeff_normal_speed: 0.008 # Transition rate coeff for V < high_speed_threshold_kmh (35 mm/s)
   cant_gradient_transition_factor: 0.72 # Desirable cant gradient 1 in 720 factor (0.72 * Ca)
   min_transition_length_m: 20.0       # IRPWM minimum standard transition length (m)
@@ -38,7 +38,7 @@ curve_standards:
   max_curve_cluster_gap_m: 350.0      # Maximum station distance between consecutive bends in same curve cluster
   straight_tangent_min_segments: 4    # Consecutive collinear stations required to anchor design tangent
   straight_tangent_angle_tol_deg: 0.02 # Maximum bearing variation (deg) per station to qualify as straight tangent
-  radius_round_interval_m: 25.0       # Standard rounding interval for estimated curve radius (m)
+  radius_round_interval_m: 5.0        # Standard rounding interval for estimated curve radius (m)
   min_fitted_radius_m: 50.0           # Minimum algebraic circle fit radius accepted (m)
   max_fitted_radius_m: 50000.0        # Maximum algebraic circle fit radius accepted (m)
   single_bend_circle_window_m: 80.0   # Chainage half-window around single-bend PI for circle fit (m)

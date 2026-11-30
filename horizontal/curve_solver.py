@@ -172,43 +172,148 @@ class HorizontalCurveSolver:
         r = float(radius_m)  # type: ignore[arg-type]
         return r, self.radius_to_degree(r)
 
+    def _equilibrium_cant_mm(self, radius_m: float, speed_kmh: float) -> float:
+        """Compute theoretical equilibrium cant (mm) for speed (km/h) and radius (m)."""
+        return (self.dynamic_gauge_mm * (speed_kmh ** 2)) / (self.cant_formula_divisor * radius_m)
+
+    def _cant_rate_coeff(self, speed_kmh: float) -> float:
+        """Select transition rate-of-gain coefficient based on operative speed threshold."""
+        return (
+            self.cant_rate_coeff_high_speed
+            if speed_kmh >= self.high_speed_threshold_kmh
+            else self.cant_rate_coeff_normal_speed
+        )
+
+    def _round_cant_safely(
+        self,
+        target_mm: float,
+        upper_limit_mm: float,
+        prefer_ceil: bool = True,
+    ) -> float:
+        """Round cant to configured step (e.g. 5 mm) without ever exceeding upper_limit_mm."""
+        bounded = max(0.0, min(target_mm, upper_limit_mm))
+        step_mm = self.cant_round_step_mm
+        if step_mm <= 0.0:
+            return bounded
+        if prefer_ceil:
+            rounded = math.ceil((bounded - 1e-9) / step_mm) * step_mm
+        else:
+            rounded = round(bounded / step_mm) * step_mm
+        if rounded > upper_limit_mm + 1e-9:
+            rounded = math.floor((upper_limit_mm + 1e-9) / step_mm) * step_mm
+        return max(0.0, min(rounded, self.max_cant_mm))
+
+    def _quantize_speed_limit(
+        self,
+        radius_m: float,
+        cant_mm: float,
+        design_speed_kmh: float,
+    ) -> float:
+        """Compute permissible speed Vmax = 0.27*sqrt(R*(Ca + Cd_max)), floored to 5 km/h & capped at design speed."""
+        v_raw = self.vmax_speed_coeff * math.sqrt(radius_m * (cant_mm + self.max_cant_deficiency_mm))
+        if v_raw >= 5.0:
+            v_quantized = float(math.floor((v_raw + 1e-9) / 5.0) * 5.0)
+        else:
+            v_quantized = round(v_raw, 1)
+        return min(design_speed_kmh, v_quantized)
+
     def _compute_cant_and_speed(
         self,
         radius_m: float,
         speed_kmh: float,
-    ) -> Tuple[float, float, float, float]:
-        """Compute rounded cant (Ca), deficiency (Cd), goods cant excess (Ce), and Vmax.
+    ) -> Tuple[float, float, float, float, float]:
+        """Compute rounded cant (Ca), operative Cd, design-speed Cd, goods Ce, and quantized Vmax.
 
-        Under RDSO IRPWM Para 406 & Indian Railways Curve Calculation Sheet (Sheet C-10):
-        1. Actual Cant (Ca) is designed for Equilibrium Speed (V_equim = 120 km/h for Group A lines,
-           or min(speed_kmh, 120.0)), rather than full max speed, to prevent excessive Cant Excess (Ce)
-           and inner-rail crushing on slow freight/goods traffic (65 km/h).
-        2. Ca must satisfy:
-           - Ca >= C_eq(Vmax) - max_cant_deficiency_mm (to ensure Cd <= 75mm)
-           - Ca is clamped to max_cant_mm (165mm).
+        Under RDSO IRPWM & Indian Railways Curve Calculation Sheet (Sheet C-10):
+        1. Target Ca is based on equilibrium speed (min(speed_kmh, 120.0)) or (C_eq - Cd_max),
+           capped strictly by min(max_cant_mm, C_goods + max_cant_excess_mm).
+        2. Ca rounds up to 5 mm steps only while remaining within that ceiling; otherwise it
+           floors down so Ce <= 75 mm and Ca <= 165 mm always hold.
+        3. Vmax is derived from Ca and max_cant_deficiency_mm, floored to 5 km/h and capped
+           at speed_kmh; operative Cd is then recomputed at min(speed_kmh, Vmax).
         """
-        c_eq = (self.dynamic_gauge_mm * (speed_kmh ** 2)) / (self.cant_formula_divisor * radius_m)
-        c_goods = (self.dynamic_gauge_mm * (self.goods_train_speed_kmh ** 2)) / (
-            self.cant_formula_divisor * radius_m
-        )
+        c_eq_design = self._equilibrium_cant_mm(radius_m, speed_kmh)
+        c_goods = self._equilibrium_cant_mm(radius_m, self.goods_train_speed_kmh)
 
         # Equilibrium speed: default 120 km/h for high speed / Group A (per Excel Sheet Row 11/25), or speed_kmh
         v_equim = min(speed_kmh, 120.0)
-        c_equim = (self.dynamic_gauge_mm * (v_equim ** 2)) / (self.cant_formula_divisor * radius_m)
+        c_equim = self._equilibrium_cant_mm(radius_m, v_equim)
 
-        # Provide cant for equilibrium speed, but ensure at least (C_eq - 75mm) so Cd <= 75mm
-        ca_min_req = max(0.0, c_eq - self.max_cant_deficiency_mm)
-        ca_target = max(ca_min_req, c_equim)
+        # Freight cant-excess ceiling takes precedence over passenger speed: Ce = Ca - C_goods <= max_cant_excess_mm
+        ca_upper_limit = min(self.max_cant_mm, c_goods + self.max_cant_excess_mm)
 
-        step_mm = self.cant_round_step_mm
-        ca_rounded = round(ca_target / step_mm) * step_mm if step_mm > 0.0 else ca_target
-        ca_rounded = min(ca_rounded, self.max_cant_mm)
+        # Target cant meets passenger equilibrium / deficiency requirement within physical ceilings
+        ca_min_req = max(0.0, c_eq_design - self.max_cant_deficiency_mm)
+        ca_target = min(max(ca_min_req, c_equim), ca_upper_limit)
+        ca_rounded = self._round_cant_safely(ca_target, ca_upper_limit, prefer_ceil=True)
 
-        cd = max(0.0, c_eq - ca_rounded)
-        effective_cd = min(cd, self.max_cant_deficiency_mm)
-        v_max = round(self.vmax_speed_coeff * math.sqrt(radius_m * (ca_rounded + effective_cd)), 1)
+        cd_at_design = max(0.0, c_eq_design - ca_rounded)
+        v_max = self._quantize_speed_limit(radius_m, ca_rounded, speed_kmh)
+        operative_speed = min(speed_kmh, v_max)
+        cd_operative = max(0.0, self._equilibrium_cant_mm(radius_m, operative_speed) - ca_rounded)
         ce = max(0.0, ca_rounded - c_goods)
-        return ca_rounded, cd, ce, v_max
+        return ca_rounded, cd_operative, cd_at_design, ce, v_max
+
+    def _compute_required_transition_length(
+        self,
+        speed_kmh: float,
+        ca_mm: float,
+        cd_mm: float,
+    ) -> float:
+        """Compute theoretical IRPWM transition length Lt before deflection-angle bounding."""
+        rate_coeff = self._cant_rate_coeff(speed_kmh)
+        lt_1 = rate_coeff * cd_mm * speed_kmh
+        lt_2 = rate_coeff * ca_mm * speed_kmh
+        lt_3 = self.cant_gradient_transition_factor * ca_mm
+        lt_raw = max(lt_1, lt_2, lt_3)
+        step_m = self.transition_round_step_m
+        lt_rounded = math.ceil((lt_raw - 1e-9) / step_m) * step_m if step_m > 0.0 else lt_raw
+        return max(self.min_transition_length_m, lt_rounded)
+
+    def _enforce_bounded_transition_limits(
+        self,
+        radius_m: float,
+        design_speed_kmh: float,
+        lt_bound_m: float,
+        ca_nominal_mm: float,
+    ) -> Tuple[float, float, float, float]:
+        """Re-derive max feasible (Ca, Cd_op, Ce, Vmax) respecting IRPWM limits inside a fixed lt_bound_m."""
+        c_goods = self._equilibrium_cant_mm(radius_m, self.goods_train_speed_kmh)
+        if lt_bound_m <= 0.0:
+            v_zero_cant = self._quantize_speed_limit(radius_m, 0.0, design_speed_kmh)
+            cd_zero_cant = max(0.0, self._equilibrium_cant_mm(radius_m, v_zero_cant))
+            return 0.0, cd_zero_cant, 0.0, v_zero_cant
+
+        grad_factor = self.cant_gradient_transition_factor
+        ca_grad_cap = (lt_bound_m / grad_factor) if grad_factor > 0.0 else ca_nominal_mm
+        ca_upper = min(ca_nominal_mm, ca_grad_cap, self.max_cant_mm, c_goods + self.max_cant_excess_mm)
+        ca_bounded = self._round_cant_safely(ca_upper, ca_upper, prefer_ceil=False)
+        ce_bounded = max(0.0, ca_bounded - c_goods)
+
+        v_cd_cap = self._quantize_speed_limit(radius_m, ca_bounded, design_speed_kmh)
+
+        # Search highest permissible speed <= v_cd_cap satisfying hard IRPWM limits (rate <= ~50-55mm/s & Cd <= 75mm)
+        permissible_rate_coeff = min(self.cant_rate_coeff_high_speed, self.cant_rate_coeff_normal_speed)
+        v_top = int(math.floor(v_cd_cap / 5.0) * 5.0) if v_cd_cap >= 5.0 else 0
+        chosen_v: Optional[float] = None
+        for v_int in range(v_top, 0, -5):
+            v_cand = float(v_int)
+            cd_cand = max(0.0, self._equilibrium_cant_mm(radius_m, v_cand) - ca_bounded)
+            req_lt = max(
+                permissible_rate_coeff * ca_bounded * v_cand,
+                permissible_rate_coeff * cd_cand * v_cand,
+                grad_factor * ca_bounded,
+            )
+            if cd_cand <= self.max_cant_deficiency_mm + 1e-6 and req_lt <= lt_bound_m + 1e-6:
+                chosen_v = v_cand
+                break
+
+        if chosen_v is None:
+            denom = permissible_rate_coeff * max(ca_bounded, 1e-6)
+            chosen_v = min(v_cd_cap, max(1.0, round(lt_bound_m / denom, 1)))
+
+        cd_bounded = max(0.0, self._equilibrium_cant_mm(radius_m, chosen_v) - ca_bounded)
+        return ca_bounded, cd_bounded, ce_bounded, chosen_v
 
     def _compute_transition_length(
         self,
@@ -222,18 +327,7 @@ class HorizontalCurveSolver:
         bound_transition: bool,
     ) -> float:
         """Compute RDSO transition spiral length Lt with optional deflection bounding."""
-        rate_coeff = (
-            self.cant_rate_coeff_high_speed
-            if speed_kmh >= self.high_speed_threshold_kmh
-            else self.cant_rate_coeff_normal_speed
-        )
-        lt_1 = rate_coeff * cd_mm * speed_kmh
-        lt_2 = rate_coeff * ca_mm * speed_kmh
-        lt_3 = self.cant_gradient_transition_factor * ca_mm
-        lt_raw = max(lt_1, lt_2, lt_3)
-        step_m = self.transition_round_step_m
-        lt_rounded = math.ceil(lt_raw / step_m) * step_m if step_m > 0.0 else lt_raw
-        lt = max(self.min_transition_length_m, lt_rounded)
+        lt = self._compute_required_transition_length(speed_kmh, ca_mm, cd_mm)
 
         if not bound_transition:
             return lt
@@ -286,21 +380,12 @@ class HorizontalCurveSolver:
             raise ValueError("Deflection angle must be strictly between 0 and 180 degrees for a curve.")
         delta_rad = math.radians(delta_deg)
 
-        ca_rounded, cd, ce, v_max = self._compute_cant_and_speed(r, v)
+        ca_rounded, cd, cd_at_design, ce, v_max = self._compute_cant_and_speed(r, v)
         effective_cd = min(cd, self.max_cant_deficiency_mm)
         operative_speed = min(v, v_max)
 
-        warnings: List[str] = []
-        if cd > self.max_cant_deficiency_mm:
-            logger.warning(
-                "Curve %s: Cant deficiency %.1fmm exceeds max %.1fmm at %.1f km/h (speed restricted to Vmax=%.1f km/h)",
-                curve_id, cd, self.max_cant_deficiency_mm, v, v_max,
-            )
-            warnings.append(f"Cant deficiency ({cd:.1f}mm) exceeds limit ({self.max_cant_deficiency_mm:.1f}mm); speed restricted to Vmax={v_max:.0f} km/h.")
-        if ce > self.max_cant_excess_mm:
-            warnings.append(f"Cant excess ({ce:.1f}mm) exceeds limit ({self.max_cant_excess_mm:.1f}mm).")
-
-        # In IR Curve calculation sheet (Cell O45), transition length uses effective Cd (<= 75mm) and operative speed
+        # Compute required transition length at operative speed & operative Cd
+        lt_required = self._compute_required_transition_length(operative_speed, ca_rounded, effective_cd)
         lt = self._compute_transition_length(
             curve_id=curve_id,
             radius_m=r,
@@ -311,6 +396,44 @@ class HorizontalCurveSolver:
             delta_rad=delta_rad,
             bound_transition=bound_transition,
         )
+
+        # If deflection angle bounded Lt below lt_required, backward-enforce IRPWM gradient & rate limits
+        is_bounded_clamped = False
+        if bound_transition and lt < lt_required - 1e-6:
+            is_bounded_clamped = True
+            ca_rounded, cd, ce, v_max = self._enforce_bounded_transition_limits(
+                radius_m=r,
+                design_speed_kmh=v,
+                lt_bound_m=lt,
+                ca_nominal_mm=ca_rounded,
+            )
+
+        warnings: List[str] = []
+        if is_bounded_clamped:
+            if lt <= 0.0:
+                warnings.append(
+                    f"Deflection ({delta_deg:.2f}°) too small for transition spiral (Lt=0m); "
+                    f"cant omitted (Ca=0mm) and speed restricted to Vmax={v_max:.0f} km/h."
+                )
+            else:
+                warnings.append(
+                    f"Bounded transition (Lt={lt:.2f}m < {lt_required:.0f}m) sets Ca={ca_rounded:.0f}mm "
+                    f"and Vmax={v_max:.0f} km/h to satisfy cant gradient (>=1 in {int(round(self.cant_gradient_transition_factor * 1000))}) "
+                    "and permissible cant rate limits."
+                )
+        elif v_max < v - 1e-6:
+            logger.warning(
+                "Curve %s: Cant deficiency %.1fmm at %.1f km/h exceeds max %.1fmm (speed restricted to Vmax=%.1f km/h)",
+                curve_id, cd_at_design, v, self.max_cant_deficiency_mm, v_max,
+            )
+            warnings.append(
+                f"Cant deficiency ({cd_at_design:.1f}mm at {v:.0f} km/h) exceeds limit ({self.max_cant_deficiency_mm:.1f}mm); "
+                f"speed restricted to Vmax={v_max:.0f} km/h (operative Cd={cd:.1f}mm)."
+            )
+        elif cd > self.max_cant_deficiency_mm:
+            warnings.append(f"Cant deficiency ({cd:.1f}mm) slightly exceeds limit ({self.max_cant_deficiency_mm:.1f}mm).")
+        if ce > self.max_cant_excess_mm:
+            warnings.append(f"Cant excess ({ce:.1f}mm) exceeds limit ({self.max_cant_excess_mm:.1f}mm).")
 
         # Shift S = Lt^2 / (24*R), Spiral Angle theta_s = Lt / (2*R), Tangent T = (R+S)*tan(delta/2) + Lt/2
         shift = (lt ** 2) / (24.0 * r) if lt > 0.0 else 0.0

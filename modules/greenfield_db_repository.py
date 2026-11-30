@@ -85,6 +85,7 @@ class GreenfieldVersionMeta:
     name: str
     status: str
     band_headers: list[dict[str, Any]] = field(default_factory=list)
+    track_kmls: list[dict[str, Any]] = field(default_factory=list)
     alignment_kml_url: Optional[str] = None
     topo_kml_url: Optional[str] = None
     dxf_url: Optional[str] = None
@@ -591,9 +592,8 @@ class GreenfieldDBRepository:
                 v.name                AS version_name,
                 v.status              AS version_status,
                 v."bandHeaders"       AS band_headers,
-                v."alignmentKmlUrl"   AS alignment_kml_url,
+                v."trackKmls"         AS track_kmls,
                 v."topoKmlUrl"        AS topo_kml_url,
-                v."dxfUrl"            AS dxf_url,
                 v.notes               AS version_notes,
                 pl."startChainage"    AS start_chainage,
                 pl."endChainage"      AS end_chainage,
@@ -625,6 +625,23 @@ class GreenfieldDBRepository:
             raw_headers = json.loads(raw_headers)
         band_headers = raw_headers if isinstance(raw_headers, list) else []
 
+        # Parse track_kmls and derive primary alignment_kml_url
+        raw_track_kmls = row.get("track_kmls")
+        if isinstance(raw_track_kmls, str):
+            try:
+                raw_track_kmls = json.loads(raw_track_kmls)
+            except Exception:
+                raw_track_kmls = []
+        track_kmls = raw_track_kmls if isinstance(raw_track_kmls, list) else []
+        alignment_kml_url = None
+        for tk in track_kmls:
+            if isinstance(tk, dict) and tk.get("kmlUrl"):
+                if str(tk.get("trackType", "")).upper() == "PROPOSED":
+                    alignment_kml_url = tk.get("kmlUrl")
+                    break
+                if not alignment_kml_url:
+                    alignment_kml_url = tk.get("kmlUrl")
+
         gauge = str(
             row.get("proposed_gauge")
             or row.get("existing_gauge")
@@ -648,9 +665,10 @@ class GreenfieldDBRepository:
             name=str(row["version_name"]),
             status=str(row["version_status"]),
             band_headers=band_headers,
-            alignment_kml_url=row.get("alignment_kml_url"),
+            track_kmls=track_kmls,
+            alignment_kml_url=alignment_kml_url,
             topo_kml_url=row.get("topo_kml_url"),
-            dxf_url=row.get("dxf_url"),
+            dxf_url=None,
             notes=row.get("version_notes"),
         )
         return project_meta, version_meta

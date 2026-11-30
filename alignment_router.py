@@ -236,6 +236,7 @@ def _detect(
     angle: float,
     line_index: Optional[int] = None,
     start_chainage_m: float = 0.0,
+    design_speed_kmh: Optional[float] = None,
 ) -> PlanProfileResponse:
     """Core calculation worker for horizontal alignment PI & curve detection."""
     corridors, options = _extract_and_stitch_corridors(data, is_kmz)
@@ -306,16 +307,23 @@ def _detect(
 
     alignment_geometry = None
     try:
+        effective_speed_kmh = (
+            float(design_speed_kmh)
+            if design_speed_kmh is not None and design_speed_kmh > 0
+            else float(CONFIG.get("railway_standards", {}).get("default_design_speed_kmh", 160.0))
+        )
         calc = AlignmentCurveCalculator()
         ctrl_pts = [(projected[0][0], projected[0][1])]
         specs = {}
         for c_idx, c in enumerate(candidates):
             ctrl_pts.append((c.easting_m, c.northing_m))
+            spec_entry: dict[str, Any] = {
+                "speed_kmh": effective_speed_kmh,
+                "is_estimated": True,
+            }
             if c.estimated_radius_m and c.estimated_radius_m > 0:
-                specs[c_idx + 1] = {
-                    "radius_m": c.estimated_radius_m,
-                    "speed_kmh": CONFIG.get("railway_standards", {}).get("default_design_speed_kmh", 160.0),
-                }
+                spec_entry["radius_m"] = c.estimated_radius_m
+            specs[c_idx + 1] = spec_entry
         ctrl_pts.append((projected[-1][0], projected[-1][1]))
         if len(ctrl_pts) >= 2:
             calc_res = calc.calculate_alignment(
@@ -351,6 +359,7 @@ async def detect_alignment(
     minimum_deflection_deg: float = Form(1.0),
     start_chainage_m: float = Form(0.0),
     line_index: Optional[int] = Form(None),
+    design_speed_kmh: Optional[float] = Form(None),
 ):
     """Detect horizontal alignment PIs and curve geometry synchronously from an uploaded KML/KMZ file."""
     name = (file.filename or "").lower()
@@ -375,6 +384,7 @@ async def detect_alignment(
             minimum_deflection_deg,
             line_index,
             start_chainage_m,
+            design_speed_kmh,
         )
         return res
     except ValueError as exc:

@@ -340,7 +340,8 @@ class AlignmentCurveCalculator:
             direction = CurveDirection.LEFT if delta_deg > 0 else CurveDirection.RIGHT
             spec = curve_specs.get(i, {})
             has_explicit_curve = (
-                spec.get("radius_m") is not None or spec.get("degree_of_curve") is not None
+                (spec.get("radius_m") is not None or spec.get("degree_of_curve") is not None)
+                and not bool(spec.get("is_estimated", False))
             )
             radius_m = spec.get("radius_m", self.default_radius_m)
             degree_of_curve = spec.get("degree_of_curve")
@@ -365,19 +366,23 @@ class AlignmentCurveCalculator:
             )
 
             avail_in = (pi[0] - last_exit_point[0]) * u1x + (pi[1] - last_exit_point[1]) * u1y
-            headroom = min(avail_in, len2) if i == n - 2 else avail_in
+            headroom = min(avail_in, len2 if i == n - 2 else len2 * 0.48)
             if not has_explicit_curve and headroom > 0.0 and solved_curve.tangent_length_m > headroom:
                 tan_half = max(math.tan(abs(delta_rad) / 2.0), 1e-6)
                 target_t = headroom * self.fallback_tangent_headroom_ratio
-                est_r = (target_t - (solved_curve.transition_length_m / 2.0)) / tan_half
-                if est_r <= self.min_fallback_radius_m:
-                    est_r = target_t / tan_half
-                if self.radius_round_interval_m > 0:
-                    est_r = math.floor(est_r / self.radius_round_interval_m) * self.radius_round_interval_m
-                r_fallback = max(self.min_fallback_radius_m, est_r)
-                if r_fallback < solved_curve.radius_m:
+                for _ in range(3):
+                    if solved_curve.tangent_length_m <= headroom:
+                        break
+                    est_r = (target_t - (solved_curve.transition_length_m / 2.0)) / tan_half
+                    if est_r <= 10.0:
+                        est_r = target_t / tan_half
+                    if self.radius_round_interval_m > 0 and est_r >= self.min_fallback_radius_m:
+                        est_r = math.floor(est_r / self.radius_round_interval_m) * self.radius_round_interval_m
+                    r_fallback = max(10.0, min(est_r, solved_curve.radius_m - 1.0))
+                    if r_fallback >= solved_curve.radius_m:
+                        break
                     logger.info(
-                        "Curve %s: Default R=%.1fm tangent (%.2fm) exceeds leg headroom (%.2fm); using R=%.1fm.",
+                        "Curve %s: Proposed R=%.1fm tangent (%.2fm) exceeds leg headroom (%.2fm); clamping to R=%.1fm.",
                         curve_id, solved_curve.radius_m, solved_curve.tangent_length_m, headroom, r_fallback,
                     )
                     solved_curve = self.solver.solve_curve(

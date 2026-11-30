@@ -24,6 +24,7 @@ from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 
 from utils.logger import get_logger
 from alignment_router import router as alignment_router
+from dtm_router import router as dtm_router
 from vertical_router import router as vertical_router
 from greenfield.greenfield_router import (
     OUTPUTS_DIR as GREENFIELD_OUTPUTS_DIR,
@@ -91,8 +92,9 @@ app.mount("/outputs", StaticFiles(directory=GREENFIELD_OUTPUTS_DIR), name="outpu
 BROWNFIELD_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/brownfield-outputs", StaticFiles(directory=BROWNFIELD_OUTPUTS_DIR), name="brownfield_outputs")
 
-# Register Alignment, Vertical Formation, DTM, Greenfield & Brownfield Composite Routes
+# Register Alignment, DTM, Vertical Formation, Greenfield & Brownfield Composite Routes
 app.include_router(alignment_router)
+app.include_router(dtm_router)
 app.include_router(vertical_router)
 app.include_router(greenfield_router)
 app.include_router(brownfield_router)
@@ -104,7 +106,7 @@ async def startup_event() -> None:
     logger.info("Greenfield outputs directory: %s", GREENFIELD_OUTPUTS_DIR)
     logger.info("Total registered routes: %d", len(app.routes))
 
-    # Optional auto-start of L-Section Kafka Consumer thread
+    # Optional auto-start of L-Section & DTM Kafka Consumer threads
     if os.environ.get("ENABLE_KAFKA_CONSUMER", "true").lower() in ("true", "1", "yes"):
         try:
             from services.lsection_kafka_service import LSectionKafkaService
@@ -112,6 +114,12 @@ async def startup_event() -> None:
             logger.info("L-Section Kafka Consumer background service started.")
         except Exception as e:
             logger.warning("Could not start L-Section Kafka Consumer on startup: %s", e)
+        try:
+            from services.dtm_kafka_service import DtmKafkaService
+            DtmKafkaService.get_instance().start()
+            logger.info("DTM Kafka Consumer background service started.")
+        except Exception as e:
+            logger.warning("Could not start DTM Kafka Consumer on startup: %s", e)
 
 
 @app.on_event("shutdown")
@@ -122,6 +130,12 @@ async def shutdown_event() -> None:
         logger.info("L-Section Kafka Consumer stopped cleanly.")
     except Exception as e:
         logger.warning("Error stopping L-Section Kafka Consumer: %s", e)
+    try:
+        from services.dtm_kafka_service import DtmKafkaService
+        DtmKafkaService.get_instance().stop()
+        logger.info("DTM Kafka Consumer stopped cleanly.")
+    except Exception as e:
+        logger.warning("Error stopping DTM Kafka Consumer: %s", e)
 
 
 @app.get("/")
@@ -132,6 +146,7 @@ def root():
         "version": "1.0.0",
         "endpoints": [
             "POST /api/v1/alignment-studio/detect",
+            "POST /api/v1/alignment-studio/dtm/query",
             "POST /api/v1/alignment-studio/vertical/generate-formation",
             "GET  /api/v1/greenfield/composite/preview/{version_id}",
             "POST /api/v1/greenfield/composite/generate",

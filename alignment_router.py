@@ -392,3 +392,82 @@ async def detect_alignment(
     except Exception as exc:
         logger.exception("Error processing alignment detection: %s", exc)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"Alignment detection failed: {exc}")
+
+
+# ------------------------------------------------------------------------------
+# Endpoint: /topo/upload (Topographic Survey / DEM / KML Upload)
+# ------------------------------------------------------------------------------
+@router.post("/api/v1/alignment-studio/topo/upload", status_code=status.HTTP_200_OK)
+async def upload_topo_file(
+    file: UploadFile = File(...),
+    project_id: Optional[str] = Form(None),
+    target_epsg: Optional[int] = Form(None),
+):
+    """
+    Upload and stage a topographic survey map or DEM raster (KML, KMZ, GeoTIFF, DEM, ZIP).
+    Uploads file to cloud S3 storage, optionally ingests DEM rasters into DTM surface registry,
+    and returns accessible URL.
+    """
+    clean_name = Path(file.filename or "topo_upload").name
+    ext = Path(clean_name).suffix.lower()
+
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    await file.close()
+
+    if not data:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded file is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"File exceeds {MAX_UPLOAD_BYTES // MIB} MiB upload limit",
+        )
+
+    import uuid
+    save_id = project_id or f"proj_{uuid.uuid4().hex[:8]}"
+
+    # Save to local staging outputs
+    temp_dir = Path(__file__).resolve().parent / "outputs" / "temp_uploads"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    local_path = temp_dir / f"{uuid.uuid4().hex[:8]}_{clean_name}"
+    local_path.write_bytes(data)
+
+    # Attempt S3 upload
+    s3_url = None
+    try:
+        from utils.s3_storage import S3StorageManager
+        s3_mgr = S3StorageManager()
+        bucket = os.environ.get("AWS_BUCKET_NAME") or "coredatarepo"
+        s3_key = f"topo/{save_id}/{local_path.name}"
+        s3_url = s3_mgr.upload_file(local_path, bucket=bucket, key=s3_key)
+    except Exception as s3_err:
+        logger.warning("Could not upload topo file to S3: %s", s3_err)
+
+    public_url = s3_url or f"/outputs/temp_uploads/{local_path.name}"
+
+    # If it is a GeoTIFF / DEM raster, ingest into DTMManager
+    dtm_record = None
+    if ext in (".tif", ".tiff", ".dem"):
+        try:
+            from modules.dtm_manager import DTMManager
+            dtm_mgr = DTMManager()
+            dtm_record = dtm_mgr.upload_and_ingest(
+                project_id=save_id,
+                filename=clean_name,
+                file_bytes=data,
+                target_epsg=target_epsg,
+            )
+        except Exception as dtm_err:
+            logger.warning("Could not ingest raster into DTMManager: %s", dtm_err)
+
+    return {
+        "status": "SUCCESS",
+        "message": "Topo file uploaded successfully",
+        "filename": clean_name,
+        "url": public_url,
+        "s3Url": public_url,
+        "topoUrl": public_url,
+        "topoKmlUrl": public_url,
+        "projectId": save_id,
+        "dtmRecord": dtm_record,
+    }
+

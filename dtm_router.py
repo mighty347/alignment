@@ -5,9 +5,10 @@ Purpose: FastAPI APIRouter for fast DEM surface elevation querying
 """
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 
 try:
     from alignment.alignment_models import DTMQueryRequest
@@ -31,6 +32,51 @@ def get_dtm_manager() -> DTMManager:
     if _dtm_manager is None:
         _dtm_manager = DTMManager()
     return _dtm_manager
+
+
+@router.get("/list", status_code=status.HTTP_200_OK)
+def list_dtm_datasets() -> list[dict[str, Any]]:
+    """List all available ingested DTM surface datasets."""
+    try:
+        return get_dtm_manager().list_all_dtm_records()
+    except Exception as exc:
+        logger.exception("Failed to list DTM records: %s", exc)
+        return []
+
+
+@router.post("/upload", status_code=status.HTTP_200_OK)
+async def upload_dtm_file(
+    file: UploadFile = File(...),
+    project_id: Optional[str] = Form(None),
+    target_epsg: Optional[int] = Form(None),
+) -> dict[str, Any]:
+    """Direct upload and ingestion of a DEM / GeoTIFF surface raster into DTM registry."""
+    clean_name = Path(file.filename or "dem_upload.tif").name
+    data = await file.read()
+    await file.close()
+
+    if not data:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Uploaded file is empty")
+
+    import uuid
+    proj_id = project_id or f"proj_{uuid.uuid4().hex[:8]}"
+
+    try:
+        record = get_dtm_manager().upload_and_ingest(
+            project_id=proj_id,
+            filename=clean_name,
+            file_bytes=data,
+            target_epsg=target_epsg,
+        )
+        return {
+            "status": "SUCCESS",
+            "message": "DEM raster ingested successfully",
+            "project_id": proj_id,
+            "record": record,
+        }
+    except Exception as exc:
+        logger.exception("Failed to ingest DEM raster: %s", exc)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, f"DEM ingestion failed: {exc}") from exc
 
 
 @router.post("/query", status_code=status.HTTP_200_OK)

@@ -117,8 +117,8 @@ class DTMManager:
         self.db_path = (base_dir / rel_db).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Database configuration (prefer explicit PG* vars, then DATABASE_URL, then config)
-        self.db_backend = (db_backend or dtm_cfg.get("db_backend", "postgres")).lower()
+        # Database configuration (prefer explicit DTM_DB_BACKEND, then PG* vars, then DATABASE_URL, then config)
+        self.db_backend = (db_backend or os.environ.get("DTM_DB_BACKEND") or dtm_cfg.get("db_backend", "postgres")).lower()
         pg_cfg = dtm_cfg.get("postgres", {})
         db_url = os.environ.get("DATABASE_URL", "").strip()
         parsed_db = urlparse(db_url) if db_url else None

@@ -35,6 +35,7 @@ import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 from pyproj import Transformer
@@ -116,14 +117,23 @@ class DTMManager:
         self.db_path = (base_dir / rel_db).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Database configuration
+        # Database configuration (prefer explicit PG* vars, then DATABASE_URL, then config)
         self.db_backend = (db_backend or dtm_cfg.get("db_backend", "postgres")).lower()
         pg_cfg = dtm_cfg.get("postgres", {})
-        self.pg_host = os.environ.get("PGHOST", pg_cfg.get("host", osm_pg_cfg.get("host", "localhost")))
-        self.pg_port = int(os.environ.get("PGPORT", pg_cfg.get("port", osm_pg_cfg.get("port", 5432))))
-        self.pg_dbname = os.environ.get("PGDATABASE", pg_cfg.get("dbname", osm_pg_cfg.get("dbname", "esp_db")))
-        self.pg_user = os.environ.get("PGUSER", pg_cfg.get("user", osm_pg_cfg.get("user", "postgres")))
-        self.pg_password = os.environ.get("PGPASSWORD", pg_cfg.get("password", osm_pg_cfg.get("password", "postgres")))
+        db_url = os.environ.get("DATABASE_URL", "").strip()
+        parsed_db = urlparse(db_url) if db_url else None
+
+        url_host = parsed_db.hostname if parsed_db and parsed_db.hostname else None
+        url_port = parsed_db.port if parsed_db and parsed_db.port else None
+        url_dbname = parsed_db.path.lstrip("/") if parsed_db and parsed_db.path else None
+        url_user = unquote(parsed_db.username) if parsed_db and parsed_db.username else None
+        url_password = unquote(parsed_db.password) if parsed_db and parsed_db.password else None
+
+        self.pg_host = os.environ.get("PGHOST") or url_host or pg_cfg.get("host", osm_pg_cfg.get("host", "localhost"))
+        self.pg_port = int(os.environ.get("PGPORT") or url_port or pg_cfg.get("port", osm_pg_cfg.get("port", 5432)))
+        self.pg_dbname = os.environ.get("PGDATABASE") or url_dbname or pg_cfg.get("dbname", osm_pg_cfg.get("dbname", "esp_db"))
+        self.pg_user = os.environ.get("PGUSER") or url_user or pg_cfg.get("user", osm_pg_cfg.get("user", "postgres"))
+        self.pg_password = os.environ.get("PGPASSWORD") or url_password or pg_cfg.get("password", osm_pg_cfg.get("password", "postgres"))
 
         self.default_s3_bucket = dtm_cfg.get("default_s3_bucket", "esp-railway-dtm-bucket")
         self.default_s3_region = dtm_cfg.get("default_s3_region", "ap-south-1")

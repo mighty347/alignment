@@ -26,6 +26,7 @@ import yaml
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 try:
     from alignment.config import __file__ as _cfg_file
@@ -470,4 +471,36 @@ async def upload_topo_file(
         "projectId": save_id,
         "dtmRecord": dtm_record,
     }
+
+
+# ------------------------------------------------------------------------------
+# Endpoint: /calculate-geometry (Horizontal Curve & Transition Recalculation)
+# ------------------------------------------------------------------------------
+class CalculateGeometryRequest(BaseModel):
+    """Request payload for recalculating horizontal alignment geometry."""
+
+    control_points: List[Tuple[float, float]] = Field(min_length=2)
+    curve_specs: Optional[dict[str, dict[str, Any]]] = None
+    start_chainage_m: float = 0.0
+
+
+CalculateGeometryRequest.model_rebuild()
+
+
+@router.post("/api/v1/alignment-studio/calculate-geometry", status_code=status.HTTP_200_OK)
+def calculate_geometry(request: CalculateGeometryRequest) -> dict[str, Any]:
+    """Compute tangents, transition spirals (TS->SC, CS->ST), and circular arcs."""
+    calc = AlignmentCurveCalculator()
+    specs = {int(k): v for k, v in request.curve_specs.items()} if request.curve_specs else None
+    try:
+        calculated = calc.calculate_alignment(
+            request.control_points,
+            curve_specs=specs,
+            start_chainage_m=request.start_chainage_m,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    return _serialize_calculated_alignment(calculated, start_chainage_m=request.start_chainage_m)
+
 

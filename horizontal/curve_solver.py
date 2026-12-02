@@ -140,6 +140,7 @@ class HorizontalCurveSolver:
         self.transition_round_step_m = float(curve_std["transition_round_step_m"])
         self.min_bounded_transition_length_m = float(curve_std["min_bounded_transition_length_m"])
         self.vmax_speed_coeff = float(curve_std["vmax_speed_coeff"])
+        self.vmax_round_step_kmh = float(curve_std.get("vmax_round_step_kmh", 5.0))
         self.goods_train_speed_kmh = float(curve_std["goods_train_speed_kmh"])
         self.chainage_precision = int(tp_std["chainage_precision"])
 
@@ -196,19 +197,26 @@ class HorizontalCurveSolver:
         v_equim = min(speed_kmh, 120.0)
         c_equim = (self.dynamic_gauge_mm * (v_equim ** 2)) / (self.cant_formula_divisor * radius_m)
 
-        # Provide cant for equilibrium speed, but ensure at least (C_eq - 75mm) so Cd <= 75mm
+        # Provide cant for equilibrium speed, ensuring Ce <= max_cant_excess_mm (74mm)
         ca_min_req = max(0.0, c_eq - self.max_cant_deficiency_mm)
-        ca_target = max(ca_min_req, c_equim)
+        ca_max_allowed = min(self.max_cant_mm, c_goods + self.max_cant_excess_mm)
+        ca_target = min(max(ca_min_req, c_equim), ca_max_allowed)
 
         step_mm = self.cant_round_step_mm
-        ca_rounded = round(ca_target / step_mm) * step_mm if step_mm > 0.0 else ca_target
+        ca_rounded = math.floor(ca_target / step_mm) * step_mm if step_mm > 0.0 else ca_target
         ca_rounded = min(ca_rounded, self.max_cant_mm)
 
-        cd = max(0.0, c_eq - ca_rounded)
-        effective_cd = min(cd, self.max_cant_deficiency_mm)
-        v_max = round(self.vmax_speed_coeff * math.sqrt(radius_m * (ca_rounded + effective_cd)), 1)
+        cd_raw = max(0.0, c_eq - ca_rounded)
+        effective_cd = min(cd_raw, self.max_cant_deficiency_mm)
+        v_max_raw = self.vmax_speed_coeff * math.sqrt(radius_m * (ca_rounded + effective_cd))
+        v_max_step = self.vmax_round_step_kmh
+        v_max = (
+            math.floor(v_max_raw / v_max_step) * v_max_step
+            if v_max_step > 0.0
+            else round(v_max_raw, 1)
+        )
         ce = max(0.0, ca_rounded - c_goods)
-        return ca_rounded, cd, ce, v_max
+        return ca_rounded, cd_raw, ce, v_max
 
     def _compute_transition_length(
         self,

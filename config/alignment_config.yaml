@@ -14,8 +14,8 @@ railway_standards:
 
 curve_standards:
   max_cant_actual_mm: 165.0           # Maximum permissible actual cant (Ca)
-  max_cant_deficiency_mm: 75.0        # Maximum permissible cant deficiency (Cd)
-  max_cant_excess_mm: 75.0            # Maximum permissible cant excess (Ce)
+  max_cant_deficiency_mm: 74.0        # Maximum permissible cant deficiency (Cd < 75mm)
+  max_cant_excess_mm: 74.0            # Maximum permissible cant excess (Ce < 75mm)
   transition_type: "CUBIC_PARABOLA"   # RDSO standard: y = x^3 / (6*R*L)
   transition_chord_step_m: 5.0        # Segment step along transition spiral (m)
   min_deflection_threshold_deg: 0.05  # Angles below this are treated as zero deflection (tangent)
@@ -33,12 +33,13 @@ curve_standards:
   transition_round_step_m: 10.0       # IR Curve Calculation Sheet transition round-up increment (m)
   min_bounded_transition_length_m: 5.0 # Minimum feasible transition length when deflection-bounded (m)
   vmax_speed_coeff: 0.27              # Vmax formula factor: 0.27 * sqrt(R * (Ca + Cd))
+  vmax_round_step_kmh: 5.0            # Floor Vmax down to nearest multiple of 5 km/h
   goods_train_speed_kmh: 65.0         # Reference goods train speed for cant excess evaluation (km/h)
   merge_continuous_curves: true       # Cluster contiguous arc chord bends into true design PIs
   max_curve_cluster_gap_m: 350.0      # Maximum station distance between consecutive bends in same curve cluster
   straight_tangent_min_segments: 4    # Consecutive collinear stations required to anchor design tangent
   straight_tangent_angle_tol_deg: 0.02 # Maximum bearing variation (deg) per station to qualify as straight tangent
-  radius_round_interval_m: 25.0       # Standard rounding interval for estimated curve radius (m)
+  radius_round_interval_m: 10.0       # Standard rounding interval for estimated curve radius (m)
   min_fitted_radius_m: 50.0           # Minimum algebraic circle fit radius accepted (m)
   max_fitted_radius_m: 50000.0        # Maximum algebraic circle fit radius accepted (m)
   single_bend_circle_window_m: 80.0   # Chainage half-window around single-bend PI for circle fit (m)

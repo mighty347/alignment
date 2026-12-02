@@ -191,6 +191,7 @@ class AlignmentCurveCalculator:
         self.default_radius_m = float(curve_std.get("default_radius_m", 1000.0))
         self.radius_round_interval_m = float(curve_std.get("radius_round_interval_m", 25.0))
         self.min_fallback_radius_m = float(curve_std.get("min_fallback_radius_m", 175.0))
+        self.max_estimated_radius_m = float(curve_std.get("max_fitted_radius_m", 50000.0))
         self.fallback_tangent_headroom_ratio = float(
             curve_std.get("fallback_tangent_headroom_ratio", 0.90)
         )
@@ -212,6 +213,17 @@ class AlignmentCurveCalculator:
             min_transition_deflection_deg=self.min_transition_deflection_deg,
             max_transition_spiral_ratio=self.max_transition_spiral_ratio,
         )
+
+    def _estimate_radius_from_headroom(self, headroom: float, delta_rad: float) -> float:
+        """Estimate a curve-specific radius from available tangent headroom and deflection angle."""
+        if headroom <= 0.0:
+            return self.min_fallback_radius_m
+        tan_half = max(math.tan(abs(delta_rad) / 2.0), 1e-6)
+        target_t = headroom * self.fallback_tangent_headroom_ratio
+        est_r = target_t / tan_half
+        if self.radius_round_interval_m > 0 and est_r >= self.min_fallback_radius_m:
+            est_r = math.floor(est_r / self.radius_round_interval_m) * self.radius_round_interval_m
+        return max(10.0, min(est_r, self.max_estimated_radius_m))
 
     def _make_tangent_element(
         self,
@@ -343,9 +355,14 @@ class AlignmentCurveCalculator:
                 (spec.get("radius_m") is not None or spec.get("degree_of_curve") is not None)
                 and not bool(spec.get("is_estimated", False))
             )
-            radius_m = spec.get("radius_m", self.default_radius_m)
+            radius_m = spec.get("radius_m")
             degree_of_curve = spec.get("degree_of_curve")
             speed_kmh = spec.get("speed_kmh", self.default_speed_kmh)
+
+            avail_in = (pi[0] - last_exit_point[0]) * u1x + (pi[1] - last_exit_point[1]) * u1y
+            headroom = min(avail_in, len2 if i == n - 2 else len2 * 0.48)
+            if radius_m is None and degree_of_curve is None:
+                radius_m = self._estimate_radius_from_headroom(headroom, delta_rad)
 
             curve_index = curve_counter
             curve_id = f"PI-{curve_index}"
@@ -365,8 +382,6 @@ class AlignmentCurveCalculator:
                 bound_transition=True,
             )
 
-            avail_in = (pi[0] - last_exit_point[0]) * u1x + (pi[1] - last_exit_point[1]) * u1y
-            headroom = min(avail_in, len2 if i == n - 2 else len2 * 0.48)
             if not has_explicit_curve and headroom > 0.0 and solved_curve.tangent_length_m > headroom:
                 tan_half = max(math.tan(abs(delta_rad) / 2.0), 1e-6)
                 target_t = headroom * self.fallback_tangent_headroom_ratio

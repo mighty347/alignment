@@ -61,7 +61,6 @@ tangent_point_standards:
 
 dtm_settings:
   storage_dir: "storage/dtm"
-  db_path: "storage/dtm/dtm_registry.sqlite"
   default_s3_bucket: "esp-railway-dtm-bucket"
   default_s3_region: "ap-south-1"
   presigned_url_expiration_seconds: 1800

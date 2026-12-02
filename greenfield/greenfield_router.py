@@ -367,7 +367,13 @@ def _publish_artifact(
     if s3_bucket:
         clean_prefix = s3_prefix.strip("/")
         key = f"{clean_prefix}/{local_path.name}" if clean_prefix else local_path.name
-        return storage_mgr.upload_file(local_path, s3_bucket, key)
+        uploaded_url = storage_mgr.upload_file(local_path, s3_bucket, key)
+        try:
+            local_path.unlink(missing_ok=True)
+            logger.info("Deleted local output file after S3 upload: %s", local_path)
+        except Exception as del_err:
+            logger.warning("Could not delete local output file %s after S3 upload: %s", local_path, del_err)
+        return uploaded_url
 
     if local_path.is_relative_to(OUTPUTS_DIR):
         rel = f"outputs/{local_path.relative_to(OUTPUTS_DIR).as_posix()}"
@@ -638,6 +644,7 @@ def _execute_greenfield_composite_job(
             request=request,
             job_id=job_id,
         )
+        cleanup_session_dir = bool(s3_bucket)
 
         saved_sheet_ids = repo.save_generated_sheets(
             version_id=payload.version_id,
@@ -649,7 +656,6 @@ def _execute_greenfield_composite_job(
             if idx < len(sheet_items):
                 sheet_items[idx].sheet_id = sheet_id
 
-        cleanup_session_dir = bool(s3_bucket)
         return sheet_items
     finally:
         if temp_dir.exists():

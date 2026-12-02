@@ -519,6 +519,7 @@ class LSectionKafkaService:
                 if not final_dxf_url and local_path and self.s3_bucket:
                     try:
                         final_dxf_url = self.upload_dxf(Path(local_path), version_id, item.sheet_number)
+                        Path(local_path).unlink(missing_ok=True)
                     except Exception as up_err:
                         logger.warning("Could not upload sheet %d to S3: %s", item.sheet_number, up_err)
 

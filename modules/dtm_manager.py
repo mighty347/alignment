@@ -28,7 +28,6 @@ import contextlib
 import json
 import math
 import os
-import sqlite3
 import time
 import uuid
 import zlib
@@ -97,7 +96,7 @@ class DTMManager:
     runtime surface sampling.
     """
 
-    def __init__(self, config_path: Optional[Path] = None, db_backend: Optional[str] = None):
+    def __init__(self, config_path: Optional[Path] = None):
         cfg_file = config_path or CONFIG_PATH_DEFAULT
         if not cfg_file.exists() and ALT_CONFIG_PATH.exists():
             cfg_file = ALT_CONFIG_PATH
@@ -115,12 +114,7 @@ class DTMManager:
         self.storage_dir = (base_dir / rel_storage).resolve()
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
-        rel_db = dtm_cfg.get("db_path", "storage/dtm/dtm_registry.sqlite")
-        self.db_path = (base_dir / rel_db).resolve()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Database configuration (prefer explicit DTM_DB_BACKEND, then PG* vars, then DATABASE_URL, then config)
-        self.db_backend = (db_backend or os.environ.get("DTM_DB_BACKEND") or dtm_cfg.get("db_backend", "postgres")).lower()
+        # PostgreSQL configuration (prefer PG* env vars, then DATABASE_URL, then config)
         pg_cfg = dtm_cfg.get("postgres", {})
         db_url = os.environ.get("DATABASE_URL", "").strip()
         parsed_db = urlparse(db_url) if db_url else None
@@ -147,49 +141,43 @@ class DTMManager:
         # In-memory raster cache for rapid hot-loop sampling (< 30ms)
         self._interpolator_cache: Dict[str, Tuple[RegularGridInterpolator, tuple, float]] = {}
 
-        self._use_postgres = False
+        if not HAS_PSYCOPG2:
+            raise RuntimeError("psycopg2 is required for PostgreSQL DTM storage.")
+
+        self._has_postgis = False
         self._pg_pool: Optional[Any] = None
-        if self.db_backend == "postgres":
-            if not HAS_PSYCOPG2:
-                logger.warning("psycopg2 is not installed; falling back to SQLite registry.")
-            else:
+        try:
+            self._pg_pool = ThreadedConnectionPool(
+                minconn=1,
+                maxconn=int(pg_cfg.get("pool_max_conn", 8)),
+                host=self.pg_host,
+                port=self.pg_port,
+                dbname=self.pg_dbname,
+                user=self.pg_user,
+                password=self.pg_password,
+                connect_timeout=3,
+            )
+            with self._get_pg_conn():
+                pass
+            logger.info(
+                "Connected to PostgreSQL database '%s' at %s:%d for DTM storage (pooled).",
+                self.pg_dbname,
+                self.pg_host,
+                self.pg_port,
+            )
+        except Exception:
+            if self._pg_pool is not None:
                 try:
-                    self._pg_pool = ThreadedConnectionPool(
-                        minconn=1,
-                        maxconn=int(pg_cfg.get("pool_max_conn", 8)),
-                        host=self.pg_host,
-                        port=self.pg_port,
-                        dbname=self.pg_dbname,
-                        user=self.pg_user,
-                        password=self.pg_password,
-                        connect_timeout=3,
-                    )
-                    with self._get_pg_conn():
-                        pass
-                    self._use_postgres = True
-                    logger.info(
-                        "Connected to PostgreSQL database '%s' at %s:%d for DTM storage (pooled).",
-                        self.pg_dbname,
-                        self.pg_host,
-                        self.pg_port,
-                    )
-                except Exception as pg_err:
-                    if self._pg_pool is not None:
-                        try:
-                            self._pg_pool.closeall()
-                        except Exception:
-                            pass
-                        self._pg_pool = None
-                    logger.warning(
-                        "Could not connect to PostgreSQL (%s). Falling back to SQLite registry at %s",
-                        pg_err,
-                        self.db_path,
-                    )
+                    self._pg_pool.closeall()
+                except Exception:
+                    pass
+                self._pg_pool = None
+            raise
 
         self._init_db()
         logger.info(
-            "Initialized DTMManager with backend=%s, storage_dir=%s",
-            "PostgreSQL" if self._use_postgres else "SQLite",
+            "Initialized DTMManager with backend=PostgreSQL (%s), storage_dir=%s",
+            self.pg_dbname,
             self.storage_dir,
         )
 
@@ -222,126 +210,71 @@ class DTMManager:
             self._pg_pool.putconn(conn)
 
     def _init_db(self) -> None:
-        """Initialize PostgreSQL/PostGIS spatial metadata registry and raster tables, or SQLite fallback."""
-        if self._use_postgres:
-            try:
-                with self._get_pg_conn() as conn:
+        """Initialize PostgreSQL (with optional PostGIS) metadata registry and raster tables."""
+        with self._get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis');")
+                self._has_postgis = bool(cur.fetchone()[0])
+
+            if not self._has_postgis:
+                try:
                     with conn.cursor() as cur:
                         cur.execute("CREATE EXTENSION IF NOT EXISTS postgis;")
-                        cur.execute(
-                            """
-                            CREATE TABLE IF NOT EXISTS dtm_records (
-                                project_id VARCHAR(128) PRIMARY KEY,
-                                source_filename VARCHAR(255) NOT NULL,
-                                crs_epsg INTEGER NOT NULL,
-                                min_x DOUBLE PRECISION NOT NULL,
-                                min_y DOUBLE PRECISION NOT NULL,
-                                max_x DOUBLE PRECISION NOT NULL,
-                                max_y DOUBLE PRECISION NOT NULL,
-                                min_elevation_m DOUBLE PRECISION NOT NULL,
-                                max_elevation_m DOUBLE PRECISION NOT NULL,
-                                resolution_x_m DOUBLE PRECISION NOT NULL,
-                                resolution_y_m DOUBLE PRECISION NOT NULL,
-                                status VARCHAR(64) NOT NULL,
-                                created_at DOUBLE PRECISION NOT NULL,
-                                geom geometry(Polygon, 4326)
-                            );
-                            CREATE INDEX IF NOT EXISTS idx_dtm_records_geom ON dtm_records USING GIST (geom);
-
-                            -- Drop legacy unused path columns if present
-                            ALTER TABLE dtm_records DROP COLUMN IF EXISTS s3_key;
-                            ALTER TABLE dtm_records DROP COLUMN IF EXISTS local_path;
-
-                            CREATE TABLE IF NOT EXISTS dtm_rasters (
-                                project_id VARCHAR(128) PRIMARY KEY REFERENCES dtm_records(project_id) ON DELETE CASCADE,
-                                width INTEGER NOT NULL,
-                                height INTEGER NOT NULL,
-                                nodata_val DOUBLE PRECISION,
-                                transform_json TEXT NOT NULL,
-                                raster_blob BYTEA NOT NULL,
-                                updated_at DOUBLE PRECISION NOT NULL
-                            );
-                            """
-                        )
                     conn.commit()
-                return
-            except Exception as exc:
-                logger.error("Failed to initialize PostgreSQL DTM tables: %s. Reverting to SQLite.", exc)
-                self._use_postgres = False
-
-        # SQLite Fallback Registry
-        with sqlite3.connect(str(self.db_path)) as conn:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dtm_records (
-                    project_id TEXT PRIMARY KEY,
-                    source_filename TEXT NOT NULL,
-                    crs_epsg INTEGER NOT NULL,
-                    min_x REAL NOT NULL,
-                    min_y REAL NOT NULL,
-                    max_x REAL NOT NULL,
-                    max_y REAL NOT NULL,
-                    min_elevation_m REAL NOT NULL,
-                    max_elevation_m REAL NOT NULL,
-                    resolution_x_m REAL NOT NULL,
-                    resolution_y_m REAL NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                )
-                """
-            )
-            # Migrate SQLite table if legacy columns exist
-            try:
-                cur = conn.cursor()
-                cur.execute("PRAGMA table_info(dtm_records)")
-                cols = [row[1] for row in cur.fetchall()]
-                if "s3_key" in cols or "local_path" in cols:
-                    cur.execute(
-                        """
-                        CREATE TABLE dtm_records_new (
-                            project_id TEXT PRIMARY KEY,
-                            source_filename TEXT NOT NULL,
-                            crs_epsg INTEGER NOT NULL,
-                            min_x REAL NOT NULL,
-                            min_y REAL NOT NULL,
-                            max_x REAL NOT NULL,
-                            max_y REAL NOT NULL,
-                            min_elevation_m REAL NOT NULL,
-                            max_elevation_m REAL NOT NULL,
-                            resolution_x_m REAL NOT NULL,
-                            resolution_y_m REAL NOT NULL,
-                            status TEXT NOT NULL,
-                            created_at REAL NOT NULL
-                        )
-                        """
+                    self._has_postgis = True
+                except Exception as pgis_err:
+                    conn.rollback()
+                    self._has_postgis = False
+                    logger.info(
+                        "PostGIS extension unavailable (%s); using standard PostgreSQL without geometry column.",
+                        pgis_err,
                     )
-                    cur.execute(
-                        """
-                        INSERT INTO dtm_records_new
-                        SELECT project_id, source_filename, crs_epsg,
-                               min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                               resolution_x_m, resolution_y_m, status, created_at
-                        FROM dtm_records
-                        """
-                    )
-                    cur.execute("DROP TABLE dtm_records")
-                    cur.execute("ALTER TABLE dtm_records_new RENAME TO dtm_records")
-            except Exception as mig_err:
-                logger.debug("SQLite column migration notice: %s", mig_err)
 
-            conn.execute(
+            geom_col_ddl = ",\n                        geom geometry(Polygon, 4326)" if self._has_postgis else ""
+            postgis_ddl = (
                 """
-                CREATE TABLE IF NOT EXISTS dtm_rasters (
-                    project_id TEXT PRIMARY KEY,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    nodata_val REAL,
-                    transform_json TEXT NOT NULL,
-                    raster_blob BLOB NOT NULL
-                )
+                    ALTER TABLE dtm_records ADD COLUMN IF NOT EXISTS geom geometry(Polygon, 4326);
+                    CREATE INDEX IF NOT EXISTS idx_dtm_records_geom ON dtm_records USING GIST (geom);
                 """
+                if self._has_postgis
+                else ""
             )
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS dtm_records (
+                        project_id VARCHAR(128) PRIMARY KEY,
+                        source_filename VARCHAR(255) NOT NULL,
+                        crs_epsg INTEGER NOT NULL,
+                        min_x DOUBLE PRECISION NOT NULL,
+                        min_y DOUBLE PRECISION NOT NULL,
+                        max_x DOUBLE PRECISION NOT NULL,
+                        max_y DOUBLE PRECISION NOT NULL,
+                        min_elevation_m DOUBLE PRECISION NOT NULL,
+                        max_elevation_m DOUBLE PRECISION NOT NULL,
+                        resolution_x_m DOUBLE PRECISION NOT NULL,
+                        resolution_y_m DOUBLE PRECISION NOT NULL,
+                        status VARCHAR(64) NOT NULL,
+                        created_at DOUBLE PRECISION NOT NULL{geom_col_ddl}
+                    );
+                    {postgis_ddl}
+
+                    -- Drop legacy unused path columns if present
+                    ALTER TABLE dtm_records DROP COLUMN IF EXISTS s3_key;
+                    ALTER TABLE dtm_records DROP COLUMN IF EXISTS local_path;
+
+                    CREATE TABLE IF NOT EXISTS dtm_rasters (
+                        project_id VARCHAR(128) PRIMARY KEY REFERENCES dtm_records(project_id) ON DELETE CASCADE,
+                        width INTEGER NOT NULL,
+                        height INTEGER NOT NULL,
+                        nodata_val DOUBLE PRECISION,
+                        transform_json TEXT NOT NULL,
+                        raster_blob BYTEA NOT NULL,
+                        updated_at DOUBLE PRECISION NOT NULL
+                    );
+                    """
+                )
             conn.commit()
 
     def generate_presigned_upload_url(
@@ -573,7 +506,7 @@ class DTMManager:
             if optimized_path.exists():
                 optimized_path.unlink(missing_ok=True)
 
-        emit(90, f"Recording DTM into {'PostgreSQL/PostGIS' if self._use_postgres else 'SQLite'} registry...")
+        emit(90, "Recording DTM into PostgreSQL registry...")
 
         record = DTMRecord(
             project_id=project_id,
@@ -591,122 +524,81 @@ class DTMManager:
             created_at=time.time(),
         )
 
-        if self._use_postgres:
-            # Transform UTM bounding box to WGS84 EPSG:4326 for PostGIS geometry
+        base_params = (
+            record.project_id,
+            record.source_filename,
+            record.crs_epsg,
+            record.min_x,
+            record.min_y,
+            record.max_x,
+            record.max_y,
+            record.min_elevation_m,
+            record.max_elevation_m,
+            record.resolution_x_m,
+            record.resolution_y_m,
+            record.status,
+            record.created_at,
+        )
+        if self._has_postgis:
             try:
                 transformer = Transformer.from_crs(f"EPSG:{final_epsg}", "EPSG:4326", always_xy=True)
                 min_lon, min_lat = transformer.transform(b_left, b_bottom)
                 max_lon, max_lat = transformer.transform(b_right, b_top)
             except Exception:
                 min_lon, min_lat, max_lon, max_lat = 0.0, 0.0, 0.0, 0.0
-
-            with self._get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    # 1. Store metadata & PostGIS envelope
-                    cur.execute(
-                        """
-                        INSERT INTO dtm_records (
-                            project_id, source_filename, crs_epsg,
-                            min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                            resolution_x_m, resolution_y_m, status, created_at, geom
-                        ) VALUES (
-                            %s, %s, %s,
-                            %s, %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s,
-                            ST_MakeEnvelope(%s, %s, %s, %s, 4326)
-                        )
-                        ON CONFLICT (project_id) DO UPDATE SET
-                            source_filename = EXCLUDED.source_filename,
-                            crs_epsg = EXCLUDED.crs_epsg,
-                            min_x = EXCLUDED.min_x,
-                            min_y = EXCLUDED.min_y,
-                            max_x = EXCLUDED.max_x,
-                            max_y = EXCLUDED.max_y,
-                            min_elevation_m = EXCLUDED.min_elevation_m,
-                            max_elevation_m = EXCLUDED.max_elevation_m,
-                            resolution_x_m = EXCLUDED.resolution_x_m,
-                            resolution_y_m = EXCLUDED.resolution_y_m,
-                            status = EXCLUDED.status,
-                            created_at = EXCLUDED.created_at,
-                            geom = EXCLUDED.geom;
-                        """,
-                        (
-                            record.project_id,
-                            record.source_filename,
-                            record.crs_epsg,
-                            record.min_x,
-                            record.min_y,
-                            record.max_x,
-                            record.max_y,
-                            record.min_elevation_m,
-                            record.max_elevation_m,
-                            record.resolution_x_m,
-                            record.resolution_y_m,
-                            record.status,
-                            record.created_at,
-                            min_lon,
-                            min_lat,
-                            max_lon,
-                            max_lat,
-                        ),
-                    )
-                    # 2. Store compressed raster grid in PostgreSQL BYTEA
-                    cur.execute(
-                        """
-                        INSERT INTO dtm_rasters (
-                            project_id, width, height, nodata_val, transform_json, raster_blob, updated_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (project_id) DO UPDATE SET
-                            width = EXCLUDED.width,
-                            height = EXCLUDED.height,
-                            nodata_val = EXCLUDED.nodata_val,
-                            transform_json = EXCLUDED.transform_json,
-                            raster_blob = EXCLUDED.raster_blob,
-                            updated_at = EXCLUDED.updated_at;
-                        """,
-                        (
-                            project_id,
-                            width_val,
-                            height_val,
-                            nodata_clean,
-                            json.dumps(transform_vals),
-                            psycopg2.Binary(compressed_grid),
-                            time.time(),
-                        ),
-                    )
-                conn.commit()
+            geom_col = ", geom"
+            geom_val = ",\n                        ST_MakeEnvelope(%s, %s, %s, %s, 4326)"
+            geom_upd = ",\n                        geom = EXCLUDED.geom"
+            record_params = base_params + (min_lon, min_lat, max_lon, max_lat)
         else:
-            # SQLite Fallback Storage
-            with sqlite3.connect(str(self.db_path)) as conn:
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO dtm_records (
+            geom_col = ""
+            geom_val = ""
+            geom_upd = ""
+            record_params = base_params
+
+        with self._get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                # 1. Store metadata (and optional PostGIS envelope)
+                cur.execute(
+                    f"""
+                    INSERT INTO dtm_records (
                         project_id, source_filename, crs_epsg,
                         min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                        resolution_x_m, resolution_y_m, status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        resolution_x_m, resolution_y_m, status, created_at{geom_col}
+                    ) VALUES (
+                        %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s{geom_val}
+                    )
+                    ON CONFLICT (project_id) DO UPDATE SET
+                        source_filename = EXCLUDED.source_filename,
+                        crs_epsg = EXCLUDED.crs_epsg,
+                        min_x = EXCLUDED.min_x,
+                        min_y = EXCLUDED.min_y,
+                        max_x = EXCLUDED.max_x,
+                        max_y = EXCLUDED.max_y,
+                        min_elevation_m = EXCLUDED.min_elevation_m,
+                        max_elevation_m = EXCLUDED.max_elevation_m,
+                        resolution_x_m = EXCLUDED.resolution_x_m,
+                        resolution_y_m = EXCLUDED.resolution_y_m,
+                        status = EXCLUDED.status,
+                        created_at = EXCLUDED.created_at{geom_upd};
                     """,
-                    (
-                        record.project_id,
-                        record.source_filename,
-                        record.crs_epsg,
-                        record.min_x,
-                        record.min_y,
-                        record.max_x,
-                        record.max_y,
-                        record.min_elevation_m,
-                        record.max_elevation_m,
-                        record.resolution_x_m,
-                        record.resolution_y_m,
-                        record.status,
-                        record.created_at,
-                    ),
+                    record_params,
                 )
-                conn.execute(
+                # 2. Store compressed raster grid in PostgreSQL BYTEA
+                cur.execute(
                     """
-                    INSERT OR REPLACE INTO dtm_rasters (
-                        project_id, width, height, nodata_val, transform_json, raster_blob
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO dtm_rasters (
+                        project_id, width, height, nodata_val, transform_json, raster_blob, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (project_id) DO UPDATE SET
+                        width = EXCLUDED.width,
+                        height = EXCLUDED.height,
+                        nodata_val = EXCLUDED.nodata_val,
+                        transform_json = EXCLUDED.transform_json,
+                        raster_blob = EXCLUDED.raster_blob,
+                        updated_at = EXCLUDED.updated_at;
                     """,
                     (
                         project_id,
@@ -714,10 +606,11 @@ class DTMManager:
                         height_val,
                         nodata_clean,
                         json.dumps(transform_vals),
-                        compressed_grid,
+                        psycopg2.Binary(compressed_grid),
+                        time.time(),
                     ),
                 )
-                conn.commit()
+            conn.commit()
 
         # Evict any stale cache entry for this project
         self._interpolator_cache.pop(project_id, None)
@@ -732,92 +625,50 @@ class DTMManager:
         )
         return asdict(record)
 
-    def get_dtm_record(self, project_id: str) -> Optional[DTMRecord]:
-        """Fetch the DTM registry record from PostgreSQL or SQLite for a given project."""
-        if self._use_postgres:
-            with self._get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT project_id, source_filename, crs_epsg,
-                               min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                               resolution_x_m, resolution_y_m, status, created_at,
-                               ST_AsText(geom) AS geom_wkt
-                        FROM dtm_records WHERE project_id = %s
-                        """,
-                        (project_id,),
-                    )
-                    row = cur.fetchone()
-                    if not row:
-                        return None
-                    return DTMRecord(*row)
+    def _pg_record_select_cols(self) -> str:
+        base = (
+            "project_id, source_filename, crs_epsg, "
+            "min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m, "
+            "resolution_x_m, resolution_y_m, status, created_at"
+        )
+        return f"{base}, ST_AsText(geom) AS geom_wkt" if self._has_postgis else base
 
-        with sqlite3.connect(str(self.db_path)) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT project_id, source_filename, crs_epsg,
-                       min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                       resolution_x_m, resolution_y_m, status, created_at
-                FROM dtm_records WHERE project_id = ?
-                """,
-                (project_id,),
-            )
-            row = cursor.fetchone()
-            if not row:
-                return None
-            return DTMRecord(*row)
+    def get_dtm_record(self, project_id: str) -> Optional[DTMRecord]:
+        """Fetch the DTM registry record from PostgreSQL for a given project."""
+        with self._get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT {self._pg_record_select_cols()} FROM dtm_records WHERE project_id = %s",
+                    (project_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return DTMRecord(*row)
 
     def list_all_dtm_records(self) -> List[Dict[str, Any]]:
-        """List all ingested DTM datasets stored in the registry."""
-        if self._use_postgres:
-            with self._get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT project_id, source_filename, crs_epsg,
-                               min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                               resolution_x_m, resolution_y_m, status, created_at,
-                               ST_AsText(geom) AS geom_wkt
-                        FROM dtm_records ORDER BY created_at DESC
-                        """
-                    )
-                    rows = cur.fetchall()
-                    return [asdict(DTMRecord(*r)) for r in rows]
-
-        with sqlite3.connect(str(self.db_path)) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT project_id, source_filename, crs_epsg,
-                       min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                       resolution_x_m, resolution_y_m, status, created_at
-                FROM dtm_records ORDER BY created_at DESC
-                """
-            )
-            rows = cursor.fetchall()
-            return [asdict(DTMRecord(*r)) for r in rows]
+        """List all ingested DTM datasets stored in the PostgreSQL registry."""
+        with self._get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT {self._pg_record_select_cols()} FROM dtm_records ORDER BY created_at DESC"
+                )
+                rows = cur.fetchall()
+                return [asdict(DTMRecord(*r)) for r in rows]
 
     def delete_dtm_record(self, project_id: str) -> bool:
-        """Deletes a DTM record and its stored raster from the database and cache."""
+        """Deletes a DTM record and its stored raster from PostgreSQL and cache."""
         self._interpolator_cache.pop(project_id, None)
-        if self._use_postgres:
-            with self._get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM dtm_rasters WHERE project_id = %s", (project_id,))
-                    cur.execute("DELETE FROM dtm_records WHERE project_id = %s", (project_id,))
-                conn.commit()
-            return True
-
-        with sqlite3.connect(str(self.db_path)) as conn:
-            conn.execute("DELETE FROM dtm_rasters WHERE project_id = ?", (project_id,))
-            conn.execute("DELETE FROM dtm_records WHERE project_id = ?", (project_id,))
+        with self._get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM dtm_rasters WHERE project_id = %s", (project_id,))
+                cur.execute("DELETE FROM dtm_records WHERE project_id = %s", (project_id,))
             conn.commit()
         return True
 
     def get_raster_grid(self, project_id: str) -> Tuple[np.ndarray, Affine, float, int]:
         """
-        Retrieves raw 2D elevation matrix and georeferencing transform directly from the database.
+        Retrieves raw 2D elevation matrix and georeferencing transform directly from PostgreSQL.
         Returns:
             (elevation_array: np.ndarray, transform: Affine, nodata: float, crs_epsg: int)
         """
@@ -825,23 +676,13 @@ class DTMManager:
         if not record or record.status != "READY":
             raise ValueError(f"DTM for project '{project_id}' is not ready or does not exist in the database.")
 
-        raster_row = None
-        if self._use_postgres:
-            with self._get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT width, height, nodata_val, transform_json, raster_blob FROM dtm_rasters WHERE project_id = %s",
-                        (project_id,),
-                    )
-                    raster_row = cur.fetchone()
-        else:
-            with sqlite3.connect(str(self.db_path)) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT width, height, nodata_val, transform_json, raster_blob FROM dtm_rasters WHERE project_id = ?",
+        with self._get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT width, height, nodata_val, transform_json, raster_blob FROM dtm_rasters WHERE project_id = %s",
                     (project_id,),
                 )
-                raster_row = cursor.fetchone()
+                raster_row = cur.fetchone()
 
         if raster_row:
             width, height, nodata_val, transform_json, raster_blob = raster_row
@@ -954,7 +795,7 @@ class DTMManager:
             metadata={
                 "project_id": project_id,
                 "source_filename": record.source_filename,
-                "backend": "PostgreSQL esp_db" if self._use_postgres else "SQLite",
+                "backend": f"PostgreSQL {self.pg_dbname}",
                 "min_elevation_m": record.min_elevation_m,
                 "max_elevation_m": record.max_elevation_m,
             },
@@ -965,17 +806,14 @@ class DTMManager:
     ) -> List[Dict[str, Any]]:
         """
         Find stored DTM datasets overlapping the given WGS84 geographic bounding box.
-        Uses PostGIS spatial index (GIST) for instant spatial query execution.
+        Uses PostGIS spatial index (GIST) when available, otherwise transforms record bounds.
         """
-        if self._use_postgres:
+        if self._has_postgis:
             with self._get_pg_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """
-                        SELECT project_id, source_filename, crs_epsg,
-                               min_x, min_y, max_x, max_y, min_elevation_m, max_elevation_m,
-                               resolution_x_m, resolution_y_m, status, created_at,
-                               ST_AsText(geom) AS geom_wkt
+                        f"""
+                        SELECT {self._pg_record_select_cols()}
                         FROM dtm_records
                         WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
                           AND ST_Intersects(geom, ST_MakeEnvelope(%s, %s, %s, %s, 4326))
@@ -986,7 +824,7 @@ class DTMManager:
                     rows = cur.fetchall()
                     return [asdict(DTMRecord(*r)) for r in rows]
 
-        # SQLite bounding box fallback
+        # Standard PostgreSQL (without PostGIS) bounding box check
         all_records = self.list_all_dtm_records()
         matches: List[Dict[str, Any]] = []
         for rec in all_records:

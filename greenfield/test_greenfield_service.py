@@ -311,3 +311,51 @@ def test_generate_blocks_when_engineering_gate_fails(
     assert any("Track buildup invariant violated" in w for w in status_data.get("warnings", []))
     assert len(list((tmp_path / "outputs").glob("gf_composite_*"))) == 1
 
+
+def test_sheet_deleted_immediately_after_s3_upload_even_if_db_save_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vid = str(uuid.uuid4())
+    bundle = _build_bundle(vid)
+    uploaded_keys: list[str] = []
+
+    class _TrackingStorage(_FakeStorage):
+        def upload_file(self, local_path: Path, bucket: str, key: str) -> str:
+            assert local_path.exists()
+            uploaded_keys.append(key)
+            return super().upload_file(local_path, bucket, key)
+
+    class _FailingSaveRepo:
+        def load_version_bundle(self, version_id: str) -> GreenfieldDBBundle:
+            return bundle
+
+        def save_generated_sheets(self, *args: Any, **kwargs: Any) -> list[str]:
+            raise RuntimeError("Simulated DB error after S3 upload")
+
+    monkeypatch.setattr(gf_router, "_create_repository", lambda cfg: _FailingSaveRepo())
+    monkeypatch.setattr(gf_router, "_create_storage_manager", lambda cfg: _TrackingStorage())
+    monkeypatch.setattr(gf_router, "_create_composite_drawer", lambda cfg, template=None: _FakeDrawer(cfg))
+    monkeypatch.setattr(gf_router, "OUTPUTS_DIR", tmp_path / "outputs")
+    monkeypatch.setattr(gf_router, "TEMP_UPLOADS_DIR", tmp_path / "temp")
+
+    with TestClient(gf_main.app) as client:
+        r_acc = client.post(
+            "/api/v1/greenfield/composite/generate",
+            json={"version_id": vid, "s3_output_bucket": "esp-out", "s3_output_prefix": "gf/run"},
+        )
+        assert r_acc.status_code == 202
+        status_url = r_acc.json()["status_url"]
+
+        status_data: dict[str, Any] = {}
+        for _ in range(50):
+            status_data = client.get(status_url).json()
+            if status_data["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+    assert status_data["status"] == "failed"
+    assert len(uploaded_keys) == 1
+    assert list((tmp_path / "outputs").glob("gf_composite_*")) == []
+    assert list((tmp_path / "outputs").rglob("*.dxf")) == []
+
+

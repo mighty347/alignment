@@ -884,14 +884,12 @@ templates:
 # ------------------------------------------------------------------------------
 dtm_settings:
   storage_dir: "storage/dtm"
-  db_backend: "postgres"               # "postgres" | "sqlite"
   postgres:
     host: "localhost"
     port: 5432
     dbname: "esp_db"
     user: "postgres"
     password: "postgres"
-  db_path: "storage/dtm/dtm_registry.sqlite"  # Fallback SQLite path
   default_s3_bucket: "esp-railway-dtm-bucket"
   default_s3_region: "ap-south-1"
   presigned_url_expiration_seconds: 1800

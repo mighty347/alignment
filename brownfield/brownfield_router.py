@@ -360,6 +360,7 @@ def _execute_brownfield_composite_job(
             request=request,
             job_id=job_id,
         )
+        cleanup_session_dir = bool(s3_bucket)
 
         saved_sheet_ids = repo.save_generated_sheets(
             version_id=payload.version_id,
@@ -383,7 +384,6 @@ def _execute_brownfield_composite_job(
                 )
             )
 
-        cleanup_session_dir = bool(s3_bucket)
         return sheet_items
     finally:
         if temp_dir.exists():

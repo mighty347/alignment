@@ -36,6 +36,10 @@ from shapely.geometry import LineString, Point
 from modules.read_kml import AlignmentResult
 from utils.geo_utils import format_chainage
 from utils.logger import get_logger
+try:
+    from horizontal.curve_solver import solve_cant_and_permissible_speed
+except ImportError:
+    from alignment.horizontal.curve_solver import solve_cant_and_permissible_speed
 
 
 logger = get_logger(__name__)
@@ -136,6 +140,29 @@ class HorizontalGeometry:
         self.max_cant_excess_mm: float = float(
             horizontal_config.get("max_cant_excess_mm", 75.0)
         )
+
+    def _solve_curve_cant_and_speed(
+        self,
+        curve_radius_m: float,
+    ) -> tuple[float, float, float, float, float]:
+        """Compute (degree, Ca, permissible_speed, Cd, Ce) honoring cant excess < limit."""
+        if curve_radius_m <= 0.0:
+            return 0.0, 0.0, self.design_speed_kmh, 0.0, 0.0
+        degree_of_curve = 1750.0 / curve_radius_m
+        ca_mm, cd_mm, ce_mm, vmax_kmh, _ = solve_cant_and_permissible_speed(
+            curve_radius_m,
+            self.design_speed_kmh,
+            equil_speed_kmh=min(self.design_speed_kmh, self.equilibrium_speed_kmh),
+            goods_speed_kmh=self.goods_speed_kmh,
+            cant_factor=13.76,
+            max_cant_mm=self.max_actual_cant_mm,
+            max_cant_deficiency_mm=self.max_cant_deficiency_mm,
+            max_cant_excess_mm=self.max_cant_excess_mm,
+            cant_round_step_mm=5.0,
+            vmax_speed_coeff=0.27,
+            vmax_round_step_kmh=5.0,
+        )
+        return degree_of_curve, ca_mm, vmax_kmh, cd_mm, ce_mm
 
     @staticmethod
     def _fit_circle_least_squares(points: Any) -> tuple[float, float, float]:
@@ -694,24 +721,13 @@ class HorizontalGeometry:
                             )
 
                 # ── Cant (Superelevation) & Speed Equations (RDSO GE:G-1) ────
-                # Degree of Curve (D = 1750 / R)
-                degree_of_curve = 1750.0 / curve_radius_m if curve_radius_m > 0 else 0.0
-
-                # Equilibrium Cant for reference speed (Ce = 13.76 * V_equil^2 / R)
-                cant_equilibrium_mm = (13.76 * self.equilibrium_speed_kmh**2) / curve_radius_m if curve_radius_m > 0 else 0.0
-                cant_goods_mm = (13.76 * self.goods_speed_kmh**2) / curve_radius_m if curve_radius_m > 0 else 0.0
-
-                raw_cant_mm = min(cant_equilibrium_mm, self.max_actual_cant_mm, cant_goods_mm + self.max_cant_excess_mm)
-                actual_cant_mm = min(float(round(raw_cant_mm / 5.0) * 5.0), self.max_actual_cant_mm)
-
-                # Max Permissible Speed (Vmax = 0.27 * sqrt(R * (Ca + Cd))) floored to lower multiple of 5 km/h
-                v_curve_max = 0.27 * math.sqrt(curve_radius_m * (actual_cant_mm + self.max_cant_deficiency_mm)) if curve_radius_m > 0 else self.design_speed_kmh
-                permissible_speed_kmh = min(self.design_speed_kmh, float(math.floor(v_curve_max / 5.0) * 5.0))
-
-                actual_cant_deficiency_mm = max(0.0, (13.76 * permissible_speed_kmh**2) / curve_radius_m - actual_cant_mm) if curve_radius_m > 0 else 0.0
-
-                # Cant Excess for slow goods trains (Cex = Ca - 13.76 * Vgoods^2 / R) per IRPWM Para 404
-                actual_cant_excess_mm = max(0.0, actual_cant_mm - cant_goods_mm) if curve_radius_m > 0 else 0.0
+                (
+                    degree_of_curve,
+                    actual_cant_mm,
+                    permissible_speed_kmh,
+                    actual_cant_deficiency_mm,
+                    actual_cant_excess_mm,
+                ) = self._solve_curve_cant_and_speed(curve_radius_m)
 
                 use_desirable_transition = self.config.get("horizontal", {}).get("use_desirable_transition", True)
                 speed_rate_factor = 0.008 if use_desirable_transition else 0.0056
@@ -818,15 +834,13 @@ class HorizontalGeometry:
                 cross_z_val = ip.get("cross_z", 0.0)
                 curve_direction = "RHS" if cross_z_val < 0 else "LHS"
 
-                degree_of_curve = 1750.0 / curve_radius_m if curve_radius_m > 0 else 0.0
-                cant_equil_final_mm = (13.76 * self.equilibrium_speed_kmh**2) / curve_radius_m if curve_radius_m > 0 else 0.0
-                cant_goods_final_mm = (13.76 * self.goods_speed_kmh**2) / curve_radius_m if curve_radius_m > 0 else 0.0
-                raw_cant_final_mm = min(cant_equil_final_mm, self.max_actual_cant_mm, cant_goods_final_mm + self.max_cant_excess_mm)
-                actual_cant_mm = min(float(round(raw_cant_final_mm / 5.0) * 5.0), self.max_actual_cant_mm)
-                v_max_final = 0.27 * math.sqrt(curve_radius_m * (actual_cant_mm + self.max_cant_deficiency_mm)) if curve_radius_m > 0 else self.design_speed_kmh
-                permissible_speed_kmh = min(self.design_speed_kmh, float(math.floor(v_max_final / 5.0) * 5.0))
-                actual_cant_deficiency_mm = max(0.0, (13.76 * permissible_speed_kmh**2) / curve_radius_m - actual_cant_mm) if curve_radius_m > 0 else 0.0
-                actual_cant_excess_mm = max(0.0, actual_cant_mm - cant_goods_final_mm) if curve_radius_m > 0 else 0.0
+                (
+                    degree_of_curve,
+                    actual_cant_mm,
+                    permissible_speed_kmh,
+                    actual_cant_deficiency_mm,
+                    actual_cant_excess_mm,
+                ) = self._solve_curve_cant_and_speed(curve_radius_m)
 
                 # ── Final Ls recompute with definitive Ca and V ───────────────
                 # Re-evaluate speed_rate_factor here so Pass 2 stays consistent with Pass 1 logic.

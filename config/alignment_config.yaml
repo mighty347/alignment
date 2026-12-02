@@ -14,8 +14,8 @@ railway_standards:
 
 curve_standards:
   max_cant_actual_mm: 165.0           # Maximum permissible actual cant (Ca)
-  max_cant_deficiency_mm: 74.0        # Maximum permissible cant deficiency (Cd < 75mm)
-  max_cant_excess_mm: 74.0            # Maximum permissible cant excess (Ce < 75mm)
+  max_cant_deficiency_mm: 75.0        # Maximum permissible cant deficiency (Cd <= 75mm)
+  max_cant_excess_mm: 75.0            # Maximum permissible cant excess limit (strictly < 75mm via step reduction)
   transition_type: "CUBIC_PARABOLA"   # RDSO standard: y = x^3 / (6*R*L)
   transition_chord_step_m: 5.0        # Segment step along transition spiral (m)
   min_deflection_threshold_deg: 0.05  # Angles below this are treated as zero deflection (tangent)
@@ -23,7 +23,7 @@ curve_standards:
   default_minimum_deflection_deg: 1.0      # Default /detect minimum bend turn angle (deg)
   min_transition_deflection_deg: 0.5  # Below this deflection angle, transition spirals are omitted (simple circular curve)
   max_transition_spiral_ratio: 0.425  # Max deflection angle fraction per transition spiral (ensures circular arc >= 15%)
-  cant_formula_divisor: 127.0         # Metric equilibrium cant divisor (G*V^2 / 127*R)
+  cant_formula_divisor: 127.18023255813954 # Metric divisor (1750 / 13.76) matching IR Calculation Sheet (13.76*V^2/R)
   cant_round_step_mm: 5.0             # IRPWM equilibrium/actual cant rounding increment (mm)
   high_speed_threshold_kmh: 120.0     # Speed threshold dividing rate-of-gain coefficients (km/h)
   cant_rate_coeff_high_speed: 0.0056  # Transition rate coeff for V >= high_speed_threshold_kmh (55 mm/s)

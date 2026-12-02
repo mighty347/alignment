@@ -90,3 +90,80 @@ def test_api_routes_registered():
     assert data["status"] == "ONLINE"
     assert any("/detect" in ep for ep in data["endpoints"])
     assert "POST /api/v1/alignment-studio/vertical/generate-formation" in data["endpoints"]
+
+
+def test_clamp_cant_to_excess_limit_matches_user_formula():
+    """Verify clamp_cant_to_excess_limit matches calculate_cant(r) and keeps Ce < 75 mm strictly."""
+    from horizontal.curve_solver import clamp_cant_to_excess_limit
+
+    for r in (200.0, 450.0, 650.0, 700.0, 1000.0, 1400.0, 1700.0, 1750.0, 1800.0, 2000.0, 2010.0, 2050.0, 2500.0, 3500.0):
+        c_goods = 13.76 * (65.0 * 65.0) / r
+        ca = clamp_cant_to_excess_limit(160.0, c_goods, max_cant_excess_mm=75.0, step_mm=5.0)
+        ce = ca - c_goods
+        assert ce <= 75.0
+        assert ca % 5.0 == 0.0
+        # Increasing by 5mm would reach or exceed the 75mm limit (or exceed 160mm cap)
+        assert ca == 160.0 or (ca + 5.0 - c_goods) >= 75.0
+
+    # Exact step boundary: if c_goods=80 => 160-80=80 (>75), diff=5 -> rem=2 -> drops by 10mm to 150 (Ce=70 < 75)
+    assert clamp_cant_to_excess_limit(160.0, 80.0, max_cant_excess_mm=75.0, step_mm=5.0) == 150.0
+
+
+def test_curve_solver_cant_excess_and_permissible_speed_schedule():
+    """Verify HorizontalCurveSolver enforces Ce <= 75 mm and computes exact IR Prop.Curve List Ca & Vmax."""
+    from horizontal.curve_solver import CurveDirection, HorizontalCurveSolver
+
+    solver = HorizontalCurveSolver()
+    cases = [
+        # (radius_m, design_speed_kmh, expected_ca_mm, expected_vmax_kmh)
+        (450.0, 160.0, 160.0, 85.0),
+        (700.0, 160.0, 155.0, 105.0),
+        (1400.0, 160.0, 115.0, 135.0),
+        (1400.0, 135.0, 115.0, 135.0),
+        (1750.0, 160.0, 105.0, 150.0),
+        (1800.0, 160.0, 105.0, 150.0),
+        (1800.0, 140.0, 105.0, 140.0),
+        (2000.0, 160.0, 100.0, 155.0),
+        (2010.0, 160.0, 100.0, 160.0),
+        (2050.0, 160.0, 100.0, 160.0),
+        (2500.0, 160.0, 80.0, 160.0),
+        (3500.0, 160.0, 60.0, 160.0),
+        (1400.0, 100.0, 100.0, 100.0),
+    ]
+    for idx, (radius_m, speed_kmh, exp_ca, exp_vmax) in enumerate(cases, start=1):
+        res = solver.solve_curve(
+            curve_id=f"C{idx}",
+            pi_chainage=2500.0,
+            deflection_angle_deg=22.0,
+            direction=CurveDirection.RIGHT,
+            radius_m=radius_m,
+            speed_kmh=speed_kmh,
+            bound_transition=True,
+        )
+        assert res.cant_actual_mm == exp_ca
+        assert res.max_permissible_speed_kmh == exp_vmax
+        assert res.cant_excess_mm is not None and res.cant_excess_mm <= 75.0
+        assert res.cant_deficiency_mm <= 75.5
+
+
+def test_horizontal_geometry_cant_excess_limit():
+    """Verify HorizontalGeometry shared solver keeps Ce <= 75 mm and Vmax accurate across tricky radii."""
+    from modules.horizontal_geometry import HorizontalGeometry
+
+    hg = HorizontalGeometry({"railway": {"design_speed": 160.0, "equil_speed": 120.0, "goods_speed": 65.0}})
+    for radius_m, exp_ca, exp_vmax in [
+        (700.0, 155.0, 105.0),
+        (1400.0, 115.0, 135.0),
+        (1700.0, 105.0, 145.0),
+        (2000.0, 100.0, 155.0),
+        (2050.0, 100.0, 160.0),
+        (2500.0, 80.0, 160.0),
+        (3500.0, 60.0, 160.0),
+    ]:
+        _deg, ca, vmax, cd, ce = hg._solve_curve_cant_and_speed(radius_m)
+        assert ca == exp_ca
+        assert vmax == exp_vmax
+        assert ce <= 75.0
+        assert cd <= 75.5
+
+

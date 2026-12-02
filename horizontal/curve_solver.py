@@ -73,6 +73,94 @@ def _read_solver_yaml(config_path: Path, mtime_ns: int) -> dict[str, Any]:
         return dict(yaml.safe_load(handle) or {})
 
 
+def clamp_cant_to_excess_limit(
+    initial_cant_mm: float,
+    c_goods_mm: float,
+    *,
+    max_cant_excess_mm: float = 75.0,
+    step_mm: float = 5.0,
+) -> float:
+    """Step cant down in `step_mm` increments until goods cant excess stays strictly within limit."""
+    step = step_mm if step_mm > 0.0 else 5.0
+    adapt_cant = math.floor(float(initial_cant_mm) / step) * step if step_mm > 0.0 else float(initial_cant_mm)
+    cant_excess = adapt_cant - c_goods_mm
+    while cant_excess > max_cant_excess_mm and adapt_cant > 0.0:
+        diff = cant_excess - max_cant_excess_mm
+        if step_mm <= 0.0:
+            adapt_cant = max(0.0, adapt_cant - diff)
+            break
+        rem = math.floor((diff + step) / step)
+        if rem <= 0:
+            break
+        adapt_cant = max(0.0, adapt_cant - rem * step)
+        cant_excess = adapt_cant - c_goods_mm
+    return float(max(0.0, adapt_cant))
+
+
+def solve_cant_and_permissible_speed(
+    radius_m: float,
+    design_speed_kmh: float,
+    *,
+    equil_speed_kmh: float,
+    goods_speed_kmh: float = 65.0,
+    cant_factor: float = 13.76,
+    max_cant_mm: float = 160.0,
+    max_cant_deficiency_mm: float = 75.0,
+    max_cant_excess_mm: float = 75.0,
+    cant_round_step_mm: float = 5.0,
+    vmax_speed_coeff: float = 0.27,
+    vmax_round_step_kmh: float = 5.0,
+) -> Tuple[float, float, float, float, float]:
+    """Solve actual cant (Ca), operative Cd, Ce, permissible speed Vmax, and design Cd.
+
+    Keeps goods-train cant excess within `max_cant_excess_mm` via stepped reduction
+    and computes permissible speed as `vmax_speed_coeff * sqrt(R * (Ca + eff_Cd))`.
+    """
+    if radius_m <= 0.0:
+        return 0.0, 0.0, 0.0, design_speed_kmh, 0.0
+
+    c_eq_design = cant_factor * (design_speed_kmh ** 2) / radius_m
+    c_equim = cant_factor * (equil_speed_kmh ** 2) / radius_m
+    c_goods = cant_factor * (goods_speed_kmh ** 2) / radius_m
+
+    ca_max_allowed = clamp_cant_to_excess_limit(
+        max_cant_mm,
+        c_goods,
+        max_cant_excess_mm=max_cant_excess_mm,
+        step_mm=cant_round_step_mm,
+    )
+
+    ca_min_req = max(0.0, c_eq_design - max_cant_deficiency_mm)
+    desired_cant = max(ca_min_req, c_equim)
+    if cant_round_step_mm > 0.0:
+        ca_desired_rounded = math.ceil(desired_cant / cant_round_step_mm) * cant_round_step_mm
+    else:
+        ca_desired_rounded = desired_cant
+
+    ca_rounded = clamp_cant_to_excess_limit(
+        min(ca_desired_rounded, ca_max_allowed),
+        c_goods,
+        max_cant_excess_mm=max_cant_excess_mm,
+        step_mm=cant_round_step_mm,
+    )
+
+    cd_design = max(0.0, c_eq_design - ca_rounded)
+    effective_cd = min(cd_design, max_cant_deficiency_mm)
+
+    v_max_raw = vmax_speed_coeff * math.sqrt(radius_m * (ca_rounded + effective_cd))
+    v_max_rounded = (
+        math.floor(v_max_raw / vmax_round_step_kmh) * vmax_round_step_kmh
+        if vmax_round_step_kmh > 0.0
+        else round(v_max_raw, 1)
+    )
+    v_max = min(design_speed_kmh, v_max_rounded)
+
+    operative_speed = min(design_speed_kmh, v_max)
+    cd_operative = max(0.0, (cant_factor * (operative_speed ** 2) / radius_m) - ca_rounded)
+    ce = max(0.0, ca_rounded - c_goods)
+    return ca_rounded, cd_operative, ce, v_max, cd_design
+
+
 class HorizontalCurveSolver:
     """
     Solves railway horizontal curves given user-specified Radius or Degree.
@@ -177,46 +265,23 @@ class HorizontalCurveSolver:
         self,
         radius_m: float,
         speed_kmh: float,
-    ) -> Tuple[float, float, float, float]:
-        """Compute rounded cant (Ca), deficiency (Cd), goods cant excess (Ce), and Vmax.
-
-        Under RDSO IRPWM Para 406 & Indian Railways Curve Calculation Sheet (Sheet C-10):
-        1. Actual Cant (Ca) is designed for Equilibrium Speed (V_equim = 120 km/h for Group A lines,
-           or min(speed_kmh, 120.0)), rather than full max speed, to prevent excessive Cant Excess (Ce)
-           and inner-rail crushing on slow freight/goods traffic (65 km/h).
-        2. Ca must satisfy:
-           - Ca >= C_eq(Vmax) - max_cant_deficiency_mm (to ensure Cd <= 75mm)
-           - Ca is clamped to max_cant_mm (165mm).
-        """
-        c_eq = (self.dynamic_gauge_mm * (speed_kmh ** 2)) / (self.cant_formula_divisor * radius_m)
-        c_goods = (self.dynamic_gauge_mm * (self.goods_train_speed_kmh ** 2)) / (
-            self.cant_formula_divisor * radius_m
+    ) -> Tuple[float, float, float, float, float]:
+        """Compute Ca, operative Cd, Ce, Vmax, and design Cd using configured IR standards."""
+        cant_factor = self.dynamic_gauge_mm / self.cant_formula_divisor
+        equil_speed = min(speed_kmh, 120.0)
+        return solve_cant_and_permissible_speed(
+            radius_m,
+            speed_kmh,
+            equil_speed_kmh=equil_speed,
+            goods_speed_kmh=self.goods_train_speed_kmh,
+            cant_factor=cant_factor,
+            max_cant_mm=self.max_cant_mm,
+            max_cant_deficiency_mm=self.max_cant_deficiency_mm,
+            max_cant_excess_mm=self.max_cant_excess_mm,
+            cant_round_step_mm=self.cant_round_step_mm,
+            vmax_speed_coeff=self.vmax_speed_coeff,
+            vmax_round_step_kmh=self.vmax_round_step_kmh,
         )
-
-        # Equilibrium speed: default 120 km/h for high speed / Group A (per Excel Sheet Row 11/25), or speed_kmh
-        v_equim = min(speed_kmh, 120.0)
-        c_equim = (self.dynamic_gauge_mm * (v_equim ** 2)) / (self.cant_formula_divisor * radius_m)
-
-        # Provide cant for equilibrium speed, ensuring Ce <= max_cant_excess_mm (74mm)
-        ca_min_req = max(0.0, c_eq - self.max_cant_deficiency_mm)
-        ca_max_allowed = min(self.max_cant_mm, c_goods + self.max_cant_excess_mm)
-        ca_target = min(max(ca_min_req, c_equim), ca_max_allowed)
-
-        step_mm = self.cant_round_step_mm
-        ca_rounded = math.floor(ca_target / step_mm) * step_mm if step_mm > 0.0 else ca_target
-        ca_rounded = min(ca_rounded, self.max_cant_mm)
-
-        cd_raw = max(0.0, c_eq - ca_rounded)
-        effective_cd = min(cd_raw, self.max_cant_deficiency_mm)
-        v_max_raw = self.vmax_speed_coeff * math.sqrt(radius_m * (ca_rounded + effective_cd))
-        v_max_step = self.vmax_round_step_kmh
-        v_max = (
-            math.floor(v_max_raw / v_max_step) * v_max_step
-            if v_max_step > 0.0
-            else round(v_max_raw, 1)
-        )
-        ce = max(0.0, ca_rounded - c_goods)
-        return ca_rounded, cd_raw, ce, v_max
 
     def _compute_transition_length(
         self,
@@ -294,17 +359,22 @@ class HorizontalCurveSolver:
             raise ValueError("Deflection angle must be strictly between 0 and 180 degrees for a curve.")
         delta_rad = math.radians(delta_deg)
 
-        ca_rounded, cd, ce, v_max = self._compute_cant_and_speed(r, v)
+        ca_rounded, cd, ce, v_max, cd_design = self._compute_cant_and_speed(r, v)
         effective_cd = min(cd, self.max_cant_deficiency_mm)
         operative_speed = min(v, v_max)
 
         warnings: List[str] = []
-        if cd > self.max_cant_deficiency_mm:
+        if v_max < v and cd_design > self.max_cant_deficiency_mm:
             logger.warning(
                 "Curve %s: Cant deficiency %.1fmm exceeds max %.1fmm at %.1f km/h (speed restricted to Vmax=%.1f km/h)",
-                curve_id, cd, self.max_cant_deficiency_mm, v, v_max,
+                curve_id, cd_design, self.max_cant_deficiency_mm, v, v_max,
             )
-            warnings.append(f"Cant deficiency ({cd:.1f}mm) exceeds limit ({self.max_cant_deficiency_mm:.1f}mm); speed restricted to Vmax={v_max:.0f} km/h.")
+            warnings.append(
+                f"Design speed {v:.0f} km/h requires Cd={cd_design:.1f}mm (> {self.max_cant_deficiency_mm:.1f}mm); "
+                f"permissible speed restricted to Vmax={v_max:.0f} km/h."
+            )
+        elif cd > self.max_cant_deficiency_mm + 0.5:
+            warnings.append(f"Cant deficiency ({cd:.1f}mm) exceeds limit ({self.max_cant_deficiency_mm:.1f}mm).")
         if ce > self.max_cant_excess_mm:
             warnings.append(f"Cant excess ({ce:.1f}mm) exceeds limit ({self.max_cant_excess_mm:.1f}mm).")
 

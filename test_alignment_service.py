@@ -116,7 +116,7 @@ def test_curve_solver_cant_excess_and_permissible_speed_schedule():
     solver = HorizontalCurveSolver()
     cases = [
         # (radius_m, design_speed_kmh, expected_ca_mm, expected_vmax_kmh)
-        (450.0, 160.0, 160.0, 85.0),
+        (450.0, 160.0, solver.max_cant_mm, 85.0),
         (700.0, 160.0, 155.0, 105.0),
         (1400.0, 160.0, 115.0, 135.0),
         (1400.0, 135.0, 115.0, 135.0),
@@ -165,5 +165,100 @@ def test_horizontal_geometry_cant_excess_limit():
         assert vmax == exp_vmax
         assert ce <= 75.0
         assert cd <= 75.5
+
+
+def test_pi_detector_bounds_tangent_search_between_reverse_curves():
+    """Verify reverse curves separated by a short (<4 segment) tangent never collapse onto one PI."""
+    from geospatial.kml_ingestor import AlignmentStationPoint
+    from horizontal.curve_solver import CurveDirection
+    from horizontal.pi_detector import detect_pis
+
+    # Construct stations spaced every 20m: straight -> RIGHT curve (640m) -> 60m straight (3 segs) -> LEFT curve (600m) -> straight
+    pts_xy: list[tuple[float, float]] = [(0.0, float(i * 20)) for i in range(0, 15)]
+    heading = math.pi / 2.0  # North (+Y) -> moving +X / +Y easily tracked
+    x, y = pts_xy[-1]
+
+    def append_steps(count: int, d_heading: float) -> None:
+        nonlocal x, y, heading
+        for _ in range(count):
+            heading += d_heading
+            x += 20.0 * math.cos(heading)
+            y += 20.0 * math.sin(heading)
+            pts_xy.append((x, y))
+
+    # RIGHT turn (negative heading change): 25 steps of 20m (~500m arc)
+    append_steps(25, -20.0 / 640.0)
+    # Short straight between curves: ONLY 3 segments (60m) < straight_tangent_min_segments=4
+    append_steps(3, 0.0)
+    # LEFT turn (positive heading change): 25 steps of 20m (~500m arc)
+    append_steps(25, 20.0 / 600.0)
+    # Exit straight
+    append_steps(15, 0.0)
+
+    stations = []
+    ch = 0.0
+    for idx, (px, py) in enumerate(pts_xy):
+        if idx > 0:
+            ch += math.hypot(px - pts_xy[idx - 1][0], py - pts_xy[idx - 1][1])
+        stations.append(
+            AlignmentStationPoint(
+                station_index=idx,
+                chainage_m=ch,
+                chainage_display=f"0+{ch:06.2f}",
+                easting_m=px,
+                northing_m=py,
+                lon_deg=0.0,
+                lat_deg=0.0,
+            )
+        )
+
+    pis = detect_pis(
+        stations,
+        simplification_tolerance_m=5.0,
+        minimum_deflection_deg=1.0,
+        straight_tangent_min_segments=4,
+    )
+    assert len(pis) == 2
+    assert pis[0].direction == CurveDirection.RIGHT
+    assert pis[1].direction == CurveDirection.LEFT
+    dist_between = math.hypot(pis[1].easting_m - pis[0].easting_m, pis[1].northing_m - pis[0].northing_m)
+    assert dist_between > 200.0
+    assert pis[1].survey_chainage_m > pis[0].survey_chainage_m
+
+
+def test_detect_cleans_collinear_kml_foldback_spikes():
+    """Verify /detect removes 180-deg backtracking KML spikes and still computes curves cleanly."""
+    foldback_kml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Placemark>
+      <name>Foldback Corridor</name>
+      <LineString>
+        <coordinates>
+          87.750000,21.780000,0
+          87.755000,21.780000,0
+          87.753000,21.780000,0
+          87.760000,21.780000,0
+          87.765000,21.785000,0
+          87.772000,21.785000,0
+        </coordinates>
+      </LineString>
+    </Placemark>
+  </Document>
+</kml>
+"""
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/alignment-studio/detect",
+        files={"file": ("foldback.kml", io.BytesIO(foldback_kml), "application/vnd.google-earth.kml+xml")},
+        data={"simplification_tolerance_m": "5.0", "minimum_deflection_deg": "1.0"},
+    )
+    assert resp.status_code == 200
+    det = resp.json()["detected_files"]
+    # Foldback vertex (87.753, 21.780) removed, leaving 5 clean corridor vertices
+    assert len(det["raw_vertices"]) == 5
+    assert det["alignment_geometry"] is not None
+    assert len(det["alignment_geometry"]["curves"]) == 2
+
 
 

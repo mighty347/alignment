@@ -133,6 +133,41 @@ def _angular_diff_rad(bearing_a: float, bearing_b: float) -> float:
     return (2.0 * math.pi - diff) if diff > math.pi else diff
 
 
+def _flattest_tangent_fallback(
+    stations: Sequence[AlignmentStationPoint],
+    bearings: Sequence[float],
+    seg_lo: int,
+    seg_hi: int,
+    default_idx: int,
+    *,
+    is_backward: bool,
+) -> tuple[float, float, float, float]:
+    """Select the flattest local tangent segment within [seg_lo, seg_hi] when no long straight run exists."""
+    n = len(stations)
+    if seg_hi > seg_lo:
+        best_i = min(
+            range(seg_lo + 1, seg_hi + 1),
+            key=lambda k: _angular_diff_rad(bearings[k], bearings[k - 1]),
+        )
+        i0 = max(seg_lo, best_i - 1)
+        i1 = min(n - 1, best_i + 1)
+    elif is_backward:
+        i1 = max(1, min(n - 1, default_idx))
+        i0 = max(0, i1 - 1)
+    else:
+        i0 = max(0, min(n - 2, default_idx))
+        i1 = min(n - 1, i0 + 1)
+
+    s_a, s_b = stations[i0], stations[i1]
+    anchor = s_b if is_backward else s_a
+    return (
+        s_b.easting_m - s_a.easting_m,
+        s_b.northing_m - s_a.northing_m,
+        anchor.easting_m,
+        anchor.northing_m,
+    )
+
+
 def _find_tangent_vector(
     stations: Sequence[AlignmentStationPoint],
     bearings: Sequence[float],
@@ -143,24 +178,26 @@ def _find_tangent_vector(
     angle_tol_deg: float,
     max_steps: int,
     fallback_window_steps: int,
+    bound_idx: Optional[int] = None,
 ) -> tuple[float, float, float, float]:
-    """Walk backward or forward from a curve station along the surveyed centerline to anchor
-    a stable straight tangent line. Returns (dx, dy, anchor_x, anchor_y).
+    """Walk backward or forward from a curve station (clamped by `bound_idx` so adjacent curves are not crossed)
+    to anchor a stable straight tangent line. Returns (dx, dy, anchor_x, anchor_y).
     """
+    del fallback_window_steps  # Preserved in signature for caller compatibility
     tol_rad = math.radians(angle_tol_deg)
     min_steps = max(1, min_segments)
-    fb_win = max(1, fallback_window_steps)
     n = len(bearings)
 
     if direction == "backward":
         count = 0
         upper = min(n - 1, start_idx)
-        lower = max(0, upper - max_steps)
+        floor_bound = max(0, bound_idx) if bound_idx is not None else 0
+        lower = max(floor_bound, upper - max_steps)
         for i in range(upper, lower, -1):
             if _angular_diff_rad(bearings[i], bearings[i - 1]) < tol_rad:
                 count += 1
                 if count >= min_steps:
-                    s_a = stations[i - 1]
+                    s_a = stations[max(0, i - 1)]
                     s_b = stations[min(len(stations) - 1, i + min_steps)]
                     return (
                         s_b.easting_m - s_a.easting_m,
@@ -170,19 +207,14 @@ def _find_tangent_vector(
                     )
             else:
                 count = 0
-        fb_end = max(1, min(len(stations) - 1, start_idx))
-        fb_start = max(0, fb_end - fb_win)
-        s_a, s_b = stations[fb_start], stations[fb_end]
-        return (
-            s_b.easting_m - s_a.easting_m,
-            s_b.northing_m - s_a.northing_m,
-            s_b.easting_m,
-            s_b.northing_m,
+        return _flattest_tangent_fallback(
+            stations, bearings, lower, upper, start_idx, is_backward=True
         )
 
     count = 0
     lo = max(1, start_idx)
-    hi = min(n, lo + max_steps)
+    ceil_bound = min(n, bound_idx) if bound_idx is not None else n
+    hi = min(ceil_bound, lo + max_steps)
     for i in range(lo, hi):
         if _angular_diff_rad(bearings[i], bearings[i - 1]) < tol_rad:
             count += 1
@@ -197,14 +229,8 @@ def _find_tangent_vector(
                 )
         else:
             count = 0
-    fb_start = max(0, min(len(stations) - 2, start_idx))
-    fb_end = min(len(stations) - 1, fb_start + fb_win)
-    s_c, s_d = stations[fb_start], stations[fb_end]
-    return (
-        s_d.easting_m - s_c.easting_m,
-        s_d.northing_m - s_c.northing_m,
-        s_c.easting_m,
-        s_c.northing_m,
+    return _flattest_tangent_fallback(
+        stations, bearings, max(0, lo - 1), min(n - 1, hi - 1), start_idx, is_backward=False
     )
 
 
@@ -413,6 +439,12 @@ def detect_pis(
 
         idx_start = _find_station_pos(station_chainages, ch_start)
         idx_end = _find_station_pos(station_chainages, ch_end)
+        prev_bound_idx = _find_station_pos(station_chainages, groups[idx - 1][-1].survey_chainage_m) if idx > 0 else 0
+        next_bound_idx = (
+            _find_station_pos(station_chainages, groups[idx + 1][0].survey_chainage_m)
+            if idx < len(groups) - 1
+            else len(bearings)
+        )
 
         dx1, dy1, x1, y1 = _find_tangent_vector(
             stations,
@@ -423,6 +455,7 @@ def detect_pis(
             angle_tol_deg=tan_angle_tol_deg,
             max_steps=max_search_steps,
             fallback_window_steps=fb_window_steps,
+            bound_idx=prev_bound_idx,
         )
         dx2, dy2, x2, y2 = _find_tangent_vector(
             stations,
@@ -433,6 +466,7 @@ def detect_pis(
             angle_tol_deg=tan_angle_tol_deg,
             max_steps=max_search_steps,
             fallback_window_steps=fb_window_steps,
+            bound_idx=next_bound_idx,
         )
 
         intersected = _intersect_tangents(dx1, dy1, x1, y1, dx2, dy2, x2, y2)

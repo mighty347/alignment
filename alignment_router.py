@@ -67,6 +67,35 @@ MAX_KML_BYTES = int(os.environ.get("ESP_ALIGNMENT_MAX_KML_MIB", "100")) * MIB
 # ------------------------------------------------------------------------------
 # Helpers: KML Corridor Stitching & Geometry Serialization
 # ------------------------------------------------------------------------------
+def _remove_collinear_foldbacks(coords: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Strip ~180-degree backtracking coordinate glitches (e.g., overlapping KML stitch artifacts)."""
+    if len(coords) < 3:
+        return list(coords)
+    avg_lat = sum(p[1] for p in coords) / len(coords)
+    lon_scale = max(0.1, math.cos(math.radians(avg_lat)))
+    stack: list[tuple[float, float]] = [coords[0], coords[1]]
+    for pt in coords[2:]:
+        while len(stack) >= 2:
+            a, b = stack[-2], stack[-1]
+            dx1, dy1 = (b[0] - a[0]) * lon_scale, b[1] - a[1]
+            dx2, dy2 = (pt[0] - b[0]) * lon_scale, pt[1] - b[1]
+            l1_sq = dx1 * dx1 + dy1 * dy1
+            l2_sq = dx2 * dx2 + dy2 * dy2
+            if l1_sq <= 1e-18:
+                stack.pop()
+                continue
+            if l2_sq <= 1e-18:
+                break
+            dot = dx1 * dx2 + dy1 * dy2
+            if dot < 0.0 and (dot * dot) >= (0.998001 * l1_sq * l2_sq):  # cos <= -0.999 (>= ~177.4 deg)
+                stack.pop()
+                continue
+            break
+        if stack[-1] != pt:
+            stack.append(pt)
+    return stack if len(stack) >= 2 else list(coords)
+
+
 def _extract_and_stitch_corridors(data: bytes, is_kmz: bool) -> tuple[list[tuple[str, list[tuple[float, float]]]], list[dict[str, Any]]]:
     """Extract and stitch fragmented LineString coordinates from KML/KMZ into continuous paths."""
     if is_kmz:
@@ -117,7 +146,7 @@ def _extract_and_stitch_corridors(data: bytes, is_kmz: bool) -> tuple[list[tuple
                 except ValueError:
                     continue
         if len(pts) >= 2:
-            parsed_lines.append((name or f"Line {idx + 1}", pts))
+            parsed_lines.append((name or f"Line {idx + 1}", _remove_collinear_foldbacks(pts)))
 
     if not parsed_lines:
         raise ValueError("No valid coordinates found in LineString elements")
@@ -177,17 +206,18 @@ def _extract_and_stitch_corridors(data: bytes, is_kmz: bool) -> tuple[list[tuple
     final_corridors: list[tuple[str, list[tuple[float, float]]]] = []
     options: list[dict[str, Any]] = []
     for idx, c in enumerate(corridors):
+        clean_c = _remove_collinear_foldbacks(c)
         name = f"Corridor {idx + 1}"
-        final_corridors.append((name, c))
+        final_corridors.append((name, clean_c))
         if len(corridors) > 1:
-            l_deg = sum(math.hypot(c[i+1][0] - c[i][0], c[i+1][1] - c[i][1]) for i in range(len(c)-1))
+            l_deg = sum(math.hypot(clean_c[i+1][0] - clean_c[i][0], clean_c[i+1][1] - clean_c[i][1]) for i in range(len(clean_c)-1))
             options.append({
                 "index": idx,
                 "name": name,
-                "point_count": len(c),
+                "point_count": len(clean_c),
                 "length_km": round((l_deg * 111000.0) / 1000.0, 2),
-                "start": f"{c[0][0]},{c[0][1]}",
-                "end": f"{c[-1][0]},{c[-1][1]}",
+                "start": f"{clean_c[0][0]},{clean_c[0][1]}",
+                "end": f"{clean_c[-1][0]},{clean_c[-1][1]}",
             })
 
     return final_corridors, options

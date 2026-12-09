@@ -53,6 +53,27 @@ class PlanProfileResponse(BaseModel):
     sheets: Optional[List[dict[str, Any]]] = None
 
 
+class DetectedCurveItem(BaseModel):
+    sr_no: int
+    delta: float
+    radius: float
+    degree: float
+    tptc_1: float
+    tpcc_1: float
+    tpcc_2: float
+    tptc_2: float
+    transition_length_m: float
+    circular_curve_length_m: float
+    total_circular_length_m: float
+    tangent_length_m: float
+    cant_ca_mm: float
+    speed_potential_kmph: Optional[float] = None
+
+
+class DetectCurvesResponse(BaseModel):
+    curves: List[DetectedCurveItem] = Field(default_factory=list)
+
+
 class JobRecord:
     """In-memory tracking record for async alignment detection jobs."""
 

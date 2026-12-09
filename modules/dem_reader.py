@@ -143,7 +143,14 @@ class DEMReader:
         """
         with rasterio.open(source_path) as src:
             src_crs = src.crs
-            if src_crs is not None and src_crs.to_string().upper() == target_crs.upper():
+            if src_crs is None:
+                self.logger.warning(
+                    "DEM '%s' has no embedded CRS (e.g. ESRI ASCII Grid .asc); assuming target CRS (%s).",
+                    source_path.name,
+                    target_crs,
+                )
+                return source_path
+            if src_crs.to_string().upper() == target_crs.upper():
                 self.logger.info("DEM CRS matches target (%s). No reprojection needed.", target_crs)
                 return source_path
             

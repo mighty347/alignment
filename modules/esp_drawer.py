@@ -1119,7 +1119,17 @@ class ESPDrawer:
             if bed_val is not None and not np.isnan(bed_val):
                 valid_bed_pts.append((ch, bed_val))
 
-            if (start_ch <= ch <= end_ch) and (hfl_val is not None or bed_val is not None):
+            # Extract Formation Level (optional explicit value from bridge_df)
+            fl_from_df = None
+            for key in ["formation level", "formation level (m)", "formation_level", "formation_level_m", "pfl", "fl"]:
+                if key in row_dict:
+                    try:
+                        fl_from_df = float(str(row_dict[key]).replace("m", "").replace("M", "").strip())
+                        break
+                    except Exception:
+                        pass
+
+            if (start_ch <= ch <= end_ch) and (hfl_val is not None or bed_val is not None or fl_from_df is not None):
                 span_str = str(row_dict.get("proposed span", row_dict.get("span", "")))
                 span_w_m = 15.0
                 m_span = re.search(r'(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)', span_str, re.IGNORECASE)
@@ -1132,6 +1142,7 @@ class ESPDrawer:
                         pass
                 bridge_records.append({
                     "ch": ch,
+                    "fl": fl_from_df,
                     "hfl": hfl_val,
                     "bed": bed_val,
                     "span_w_m": span_w_m,
@@ -1157,13 +1168,15 @@ class ESPDrawer:
             x1_bar = max(origin_x, x_center - half_w_mm)
             x2_bar = min(origin_x + draw_length_mm, x_center + half_w_mm)
 
-            fl_val = None
+            fl_val = br.get("fl")
             y_pfl = origin_y + 10.0
             if chainages is not None and fl is not None and len(chainages) > 0 and len(fl) > 0:
                 mask = ~np.isnan(fl)
                 if np.any(mask):
-                    fl_val = float(np.interp(ch, chainages[mask], fl[mask]))
-                    y_pfl = self._elev_to_y(fl_val, datum_elev, origin_y)
+                    interp_fl = float(np.interp(ch, chainages[mask], fl[mask]))
+                    if fl_val is None or np.isnan(fl_val):
+                        fl_val = interp_fl
+                    y_pfl = self._elev_to_y(interp_fl, datum_elev, origin_y)
 
             # Attach HFL, Bed Level & Formation Level text values cleanly ABOVE the Proposed Formation Level (PFL)
             y_text_base = y_pfl + 1.5

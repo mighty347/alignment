@@ -254,11 +254,27 @@ def test_detect_cleans_collinear_kml_foldback_spikes():
         data={"simplification_tolerance_m": "5.0", "minimum_deflection_deg": "1.0"},
     )
     assert resp.status_code == 200
-    det = resp.json()["detected_files"]
-    # Foldback vertex (87.753, 21.780) removed, leaving 5 clean corridor vertices
-    assert len(det["raw_vertices"]) == 5
-    assert det["alignment_geometry"] is not None
-    assert len(det["alignment_geometry"]["curves"]) == 2
+    body = resp.json()
+    assert "curves" in body
+    assert len(body["curves"]) == 2
+    first = body["curves"][0]
+    for key in (
+        "sr_no",
+        "delta",
+        "radius",
+        "degree",
+        "tptc_1",
+        "tpcc_1",
+        "tpcc_2",
+        "tptc_2",
+        "transition_length_m",
+        "circular_curve_length_m",
+        "total_circular_length_m",
+        "tangent_length_m",
+        "cant_ca_mm",
+        "speed_potential_kmph",
+    ):
+        assert key in first
 
 
 

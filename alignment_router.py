@@ -42,14 +42,14 @@ with CONFIG_PATH.open(encoding="utf-8") as _f:
 
 try:
     from alignment.utils.logger import get_logger
-    from alignment.alignment_models import PlanProfileResponse
+    from alignment.alignment_models import DetectCurvesResponse, DetectedCurveItem, PlanProfileResponse
     from alignment.geospatial.kml_ingestor import KMLAlignmentIngestor
     from alignment.horizontal.pi_detector import detect_pis
     from alignment.horizontal.curve_solver import CurveDirection, HorizontalCurveSolver
     from alignment.horizontal.alignment_curve_calculator import AlignmentCurveCalculator, CalculatedAlignment
 except ImportError:
     from utils.logger import get_logger
-    from alignment_models import PlanProfileResponse
+    from alignment_models import DetectCurvesResponse, DetectedCurveItem, PlanProfileResponse
     from geospatial.kml_ingestor import KMLAlignmentIngestor
     from horizontal.pi_detector import detect_pis
     from horizontal.curve_solver import CurveDirection, HorizontalCurveSolver
@@ -268,9 +268,9 @@ def _detect(
     line_index: Optional[int] = None,
     start_chainage_m: float = 0.0,
     design_speed_kmh: Optional[float] = None,
-) -> PlanProfileResponse:
+) -> DetectCurvesResponse:
     """Core calculation worker for horizontal alignment PI & curve detection."""
-    corridors, options = _extract_and_stitch_corridors(data, is_kmz)
+    corridors, _options = _extract_and_stitch_corridors(data, is_kmz)
     if not corridors:
         raise ValueError("No LineString corridor found in KML/KMZ file")
 
@@ -284,7 +284,6 @@ def _detect(
     epsg = ingestor.detect_utm_epsg(sum(p[0] for p in coords) / len(coords), sum(p[1] for p in coords) / len(coords))
     transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
     projected = [transformer.transform(*pt) for pt in coords]
-    length = sum(math.dist(a, b) for a, b in zip(projected, projected[1:]))
 
     stations, epsg = ingestor.process_and_resample(
         coords,
@@ -304,39 +303,7 @@ def _detect(
         radius_round_interval_m=curve_std.get("radius_round_interval_m", 25.0),
     )
 
-    raw_lines = []
-    cumulative_m = float(start_chainage_m)
-    for seg_idx, (p1, p2) in enumerate(zip(projected, projected[1:])):
-        seg_dist = math.dist(p1, p2)
-        dx = p2[0] - p1[0]
-        dy = p2[1] - p1[1]
-        bearing = (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
-        raw_lines.append({
-            "line_id": f"Line {seg_idx + 1}",
-            "segment_index": seg_idx,
-            "start_easting_m": round(p1[0], 3),
-            "start_northing_m": round(p1[1], 3),
-            "end_easting_m": round(p2[0], 3),
-            "end_northing_m": round(p2[1], 3),
-            "length_m": round(seg_dist, 3),
-            "bearing_deg": round(bearing, 2),
-            "start_chainage_m": round(cumulative_m, 2),
-            "end_chainage_m": round(cumulative_m + seg_dist, 2),
-        })
-        cumulative_m += seg_dist
-
-    raw_vertices = [
-        {
-            "vertex_index": i,
-            "easting_m": round(p[0], 3),
-            "northing_m": round(p[1], 3),
-            "lon_deg": coords[i][0],
-            "lat_deg": coords[i][1],
-        }
-        for i, p in enumerate(projected)
-    ]
-
-    alignment_geometry = None
+    curve_items: List[DetectedCurveItem] = []
     try:
         effective_speed_kmh = (
             float(design_speed_kmh)
@@ -362,28 +329,39 @@ def _detect(
                 curve_specs=specs if specs else None,
                 start_chainage_m=start_chainage_m,
             )
-            alignment_geometry = _serialize_calculated_alignment(calc_res, start_chainage_m=start_chainage_m)
+            for idx_crv, crv in enumerate(calc_res.curves, start=1):
+                curve_items.append(
+                    DetectedCurveItem(
+                        sr_no=idx_crv,
+                        delta=round(float(crv.deflection_angle_deg), 4),
+                        radius=round(float(crv.radius_m), 3),
+                        degree=round(float(crv.degree_of_curve), 4),
+                        tptc_1=round(float(crv.chainage_ts), 3),
+                        tpcc_1=round(float(crv.chainage_sc), 3),
+                        tpcc_2=round(float(crv.chainage_cs), 3),
+                        tptc_2=round(float(crv.chainage_st), 3),
+                        transition_length_m=round(float(crv.transition_length_m), 3),
+                        circular_curve_length_m=round(float(crv.circular_length_m), 3),
+                        total_circular_length_m=round(float(crv.total_curve_length_m), 3),
+                        tangent_length_m=round(float(crv.tangent_length_m), 3),
+                        cant_ca_mm=round(float(crv.cant_actual_mm), 2),
+                        speed_potential_kmph=(
+                            round(float(crv.max_permissible_speed_kmh), 2)
+                            if crv.max_permissible_speed_kmh is not None
+                            else None
+                        ),
+                    )
+                )
     except Exception as exc:
         logger.warning("Could not compute full alignment curve geometry: %s", exc)
 
-    result = {
-        "epsg": epsg,
-        "total_length_m": round(length, 3),
-        "raw_vertices": raw_vertices,
-        "raw_lines": raw_lines,
-        "stations": [asdict(s) for s in stations],
-        "candidates": [asdict(p) for p in candidates],
-        "alignment_geometry": alignment_geometry,
-        "line_options": options if options else None,
-        "selected_line_index": idx,
-    }
-    return PlanProfileResponse(dxf_files_path=[], detected_files=result)
+    return DetectCurvesResponse(curves=curve_items)
 
 
 # ------------------------------------------------------------------------------
 # Endpoint: /detect (Horizontal Alignment PI & Curve Detection)
 # ------------------------------------------------------------------------------
-@router.post("/api/v1/alignment-studio/detect", response_model=PlanProfileResponse, status_code=status.HTTP_200_OK)
+@router.post("/api/v1/alignment-studio/detect", response_model=DetectCurvesResponse, status_code=status.HTTP_200_OK)
 async def detect_alignment(
     file: UploadFile = File(...),
     simplification_tolerance_m: float = Form(5.0),
@@ -475,9 +453,9 @@ async def upload_topo_file(
 
     public_url = s3_url or f"/outputs/temp_uploads/{local_path.name}"
 
-    # If it is a GeoTIFF / DEM raster, ingest into DTMManager
+    # If it is a GeoTIFF / DEM / ESRI ASCII Grid raster, ingest into DTMManager
     dtm_record = None
-    if ext in (".tif", ".tiff", ".dem"):
+    if ext in (".tif", ".tiff", ".dem", ".asc"):
         try:
             from modules.dtm_manager import DTMManager
             dtm_mgr = DTMManager()

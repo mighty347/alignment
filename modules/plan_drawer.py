@@ -2416,22 +2416,25 @@ class PlanDrawer:
         )
 
         # 4. Draw Curve Table (Bottom of Plan View)
+        sheet_curve_df = self._filter_curves_for_sheet(sheet_ip_df, start_ch, end_ch)
         curve_table_w = 0.0
-        if not sheet_ip_df.empty:
+        if not sheet_curve_df.empty:
             curve_table_w = sum([14.0, 14.0, 22.0, 22.0, 22.0, 22.0, 20.0, 16.0, 18.0, 18.0, 16.0, 20.0, 20.0, 20.0, 18.0, 20.0]) * anno_scale
             self._draw_curve_table(
                 msp=msp,
-                ip_df=sheet_ip_df,
+                ip_df=sheet_curve_df,
                 x=margin + (15.0 * anno_scale),
                 y=margin + (8.0 * anno_scale),
                 anno_scale=anno_scale,
+                start_ch=start_ch,
+                end_ch=end_ch,
             )
 
         # 4b. Draw Gradient Table
         grad_table_w = 0.0
         if vip_df is not None and not vip_df.empty:
             grad_table_w = sum([14.0, 22.0, 22.0, 18.0, 22.0, 18.0, 18.0, 20.0]) * anno_scale
-            x_grad = (margin + 15.0 * anno_scale + curve_table_w + 10.0 * anno_scale) if (not sheet_ip_df.empty) else (margin + 15.0 * anno_scale)
+            x_grad = (margin + 15.0 * anno_scale + curve_table_w + 10.0 * anno_scale) if (not sheet_curve_df.empty) else (margin + 15.0 * anno_scale)
             self._draw_gradient_table(
                 msp=msp,
                 vip_df=vip_df,
@@ -2445,7 +2448,7 @@ class PlanDrawer:
         # 4c. Draw Bridge / Structure Table
         if bridge_df is not None and not bridge_df.empty:
             x_br = margin + 15.0 * anno_scale
-            if not sheet_ip_df.empty:
+            if not sheet_curve_df.empty:
                 x_br += curve_table_w + 10.0 * anno_scale
             if vip_df is not None and not vip_df.empty:
                 x_br += grad_table_w + 10.0 * anno_scale
@@ -3043,6 +3046,7 @@ class PlanDrawer:
                 end_ch=end_ch,
                 anno_scale=1.0,
                 collision_mgr=collision_mgr,
+                valign_res=valign_res,
             )
 
         # Draw Gradient Callouts
@@ -3072,22 +3076,25 @@ class PlanDrawer:
 
 
         # Curve Summary Table (Bottom of Plan View Panel)
+        sheet_curve_df = self._filter_curves_for_sheet(ip_df, start_ch, end_ch)
         curve_table_w = 0.0
-        if ip_df is not None and not ip_df.empty:
+        if not sheet_curve_df.empty:
             curve_table_w = sum([14.0, 14.0, 22.0, 22.0, 22.0, 22.0, 20.0, 16.0, 18.0, 18.0, 16.0, 20.0, 20.0, 20.0, 18.0, 20.0])
             self._draw_curve_table(
                 msp=msp,
-                ip_df=ip_df,
+                ip_df=sheet_curve_df,
                 x=origin_x + 15.0,
                 y=plan_bot_y + 8.0,
                 anno_scale=1.0,
+                start_ch=start_ch,
+                end_ch=end_ch,
             )
 
         # Gradient Summary Table (Bottom of Plan View Panel)
         grad_table_w = 0.0
         if vip_df is not None and not vip_df.empty:
             grad_table_w = sum([14.0, 22.0, 22.0, 18.0, 22.0, 18.0, 18.0, 20.0])
-            x_grad = (origin_x + 15.0 + curve_table_w + 10.0) if (ip_df is not None and not ip_df.empty) else (origin_x + 15.0)
+            x_grad = (origin_x + 15.0 + curve_table_w + 10.0) if (not sheet_curve_df.empty) else (origin_x + 15.0)
             self._draw_gradient_table(
                 msp=msp,
                 vip_df=vip_df,
@@ -3101,7 +3108,7 @@ class PlanDrawer:
         # Bridge & Structure Summary Table (Bottom of Plan View Panel)
         if bridge_df is not None and not bridge_df.empty:
             x_br = origin_x + 15.0
-            if ip_df is not None and not ip_df.empty:
+            if not sheet_curve_df.empty:
                 x_br += curve_table_w + 10.0
             if vip_df is not None and not vip_df.empty:
                 x_br += grad_table_w + 10.0
@@ -4394,6 +4401,63 @@ class PlanDrawer:
                 w_sum += 0.60
         return w_sum * text_height * width_factor
 
+    @staticmethod
+    def _parse_optional_level(row_dict: dict[str, Any], keys: list[str]) -> Optional[float]:
+        """Parse the first valid numeric elevation value from a case-insensitive row dict."""
+        for key in keys:
+            if key not in row_dict:
+                continue
+            raw_val = row_dict[key]
+            if raw_val is None or pd.isna(raw_val):
+                continue
+            cleaned = str(raw_val).replace("m", "").replace("M", "").strip()
+            if not cleaned or cleaned.lower() in {"nan", "none", "-", "na", "n/a"}:
+                continue
+            try:
+                val = float(cleaned)
+                if not math.isnan(val):
+                    return val
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    def _extract_bridge_levels(
+        self,
+        row_dict: dict[str, Any],
+        ch: float,
+        valign_res: Optional[Any] = None,
+    ) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        """Extract Formation Level, HFL, and Bed Level for a bridge, falling back to profile FL."""
+        fl_val = self._parse_optional_level(
+            row_dict,
+            ["formation level", "formation level (m)", "formation_level", "formation_level_m", "pfl", "fl"],
+        )
+        if fl_val is None and valign_res is not None:
+            prof_df = getattr(valign_res, "profile_dataframe", None)
+            if prof_df is not None and hasattr(prof_df, "empty") and not prof_df.empty:
+                if "chainage_m" in prof_df.columns and "formation_level_m" in prof_df.columns:
+                    valid_prof = prof_df[["chainage_m", "formation_level_m"]].dropna()
+                    if not valid_prof.empty:
+                        fl_interp = float(
+                            np.interp(
+                                ch,
+                                valid_prof["chainage_m"].to_numpy(dtype=float),
+                                valid_prof["formation_level_m"].to_numpy(dtype=float),
+                            )
+                        )
+                        if not math.isnan(fl_interp):
+                            fl_val = fl_interp
+
+        hfl_val = self._parse_optional_level(
+            row_dict,
+            ["hfl", "hfl (m)", "h.f.l", "h.f.l.", "high flood level", "design hfl", "hfl_m"],
+        )
+        bed_val = self._parse_optional_level(
+            row_dict,
+            ["bed level", "bed level (m)", "bed_level", "bed_level_m", "bed rl", "bed level (rl)", "bl", "bed_m"],
+        )
+        return fl_val, hfl_val, bed_val
+
     def _draw_bridge_callouts(
         self,
         msp: Any,
@@ -4403,6 +4467,7 @@ class PlanDrawer:
         end_ch: float,
         anno_scale: float,
         collision_mgr: Optional[PlanTextCollisionManager] = None,
+        valign_res: Optional[Any] = None,
     ) -> None:
         """Render standard Indian Railways bridge and culvert structure callouts at 60° angle in Plan View."""
         if bridge_df is None or not hasattr(bridge_df, "empty") or bridge_df.empty:
@@ -4499,6 +4564,19 @@ class PlanDrawer:
                 type_part = f"{br_type}" if br_type else "CULVERT"
                 txt_callout = f"{prefix} {br_label} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
 
+            fl_val, hfl_val, bed_val = self._extract_bridge_levels(row_dict, ch, valign_res=valign_res)
+            level_parts: list[str] = []
+            if fl_val is not None:
+                level_parts.append(f"FL: {fl_val:.3f}M")
+            if hfl_val is not None:
+                level_parts.append(f"HFL: {hfl_val:.2f}M")
+            if bed_val is not None:
+                level_parts.append(f"BED LEVEL: {bed_val:.2f}M")
+            callout_lines = [txt_callout]
+            if level_parts:
+                callout_lines.append("  ".join(level_parts))
+            txt_callout_mtext = "\\P".join(callout_lines)
+
             px, py, heading = get_paper_pos(ch)
             perp = heading + (math.pi / 2.0)
             w_half = max(4.0, (self.formation_width_m / 2.0) + 0.5)
@@ -4540,7 +4618,8 @@ class PlanDrawer:
                 )
 
             # 2. Dynamic Collision Avoidance Solver (Multi-Tier & Both Sides):
-            sh_len = self._calc_text_width(txt_callout, text_height=2.2 * anno_scale)
+            sh_len = max(self._calc_text_width(line, text_height=2.2 * anno_scale) for line in callout_lines)
+            callout_text_h = (2.3 * len(callout_lines) + (0.9 * max(0, len(callout_lines) - 1))) * anno_scale
             candidate_offsets = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0]
 
             if collision_mgr is not None:
@@ -4549,7 +4628,7 @@ class PlanDrawer:
                     py=py,
                     heading=heading,
                     text_w=sh_len,
-                    text_h=2.3 * anno_scale,
+                    text_h=callout_text_h,
                     formation_clearance=w_half,
                     preferred_side=1.0,
                     anno_scale=anno_scale,
@@ -4574,7 +4653,7 @@ class PlanDrawer:
                     tx_cand = px + (w_half + offset_raw) * perp_dx + (0.5 * anno_scale) * t_up_x
                     ty_cand = py + (w_half + offset_raw) * perp_dy + (0.5 * anno_scale) * t_up_y
 
-                    th = 2.3 * anno_scale
+                    th = callout_text_h
                     p1 = (tx_cand, ty_cand)
                     p2 = (tx_cand + sh_len * math.cos(r_rad), ty_cand + sh_len * math.sin(r_rad))
                     p3 = (p2[0] + th * t_up_x, p2[1] + th * t_up_y)
@@ -4598,7 +4677,7 @@ class PlanDrawer:
                         px + (w_half + fallback_offset) * perp_dx + (0.5 * anno_scale) * t_up_x,
                         py + (w_half + fallback_offset) * perp_dy + (0.5 * anno_scale) * t_up_y,
                     )
-                    th = 2.3 * anno_scale
+                    th = callout_text_h
                     p1 = best_t_pos
                     p2 = (p1[0] + sh_len * math.cos(r_rad), p1[1] + sh_len * math.sin(r_rad))
                     p3 = (p2[0] + th * t_up_x, p2[1] + th * t_up_y)
@@ -4618,7 +4697,7 @@ class PlanDrawer:
             # 4. Draw Bridge details text with native AutoCAD canvas background mask
             add_masked_mtext(
                 msp=msp,
-                text=txt_callout,
+                text=txt_callout_mtext,
                 insert=best_t_pos,
                 char_height=2.2 * anno_scale,
                 rotation_deg=float(r_deg),
@@ -5318,6 +5397,40 @@ class PlanDrawer:
             return f"1 IN {n_comp}"
         return "LEVEL"
 
+    @staticmethod
+    def _filter_curves_for_sheet(
+        ip_df: Optional[pd.DataFrame],
+        start_ch: float,
+        end_ch: float,
+    ) -> pd.DataFrame:
+        """Return only valid horizontal curves overlapping [start_ch, end_ch]."""
+        if ip_df is None or ip_df.empty:
+            return pd.DataFrame()
+
+        kept_indices = []
+        for idx, r in ip_df.iterrows():
+            rad = float(r.get("radius_m", 0.0) or 0.0)
+            if rad <= 0.0:
+                continue
+            ip_ch = float(r.get("chainage_m", 0.0) or 0.0)
+            t_len = float(r.get("tangent_length_m", 0.0) or 0.0)
+            tptc_raw = r.get("tptc_chainage_m")
+            ctpt_raw = r.get("ctpt_chainage_m")
+            tptc = float(tptc_raw) if pd.notna(tptc_raw) else max(0.0, ip_ch - t_len)
+            ctpt = float(ctpt_raw) if pd.notna(ctpt_raw) else (ip_ch + t_len)
+
+            if ctpt > tptc:
+                overlaps = ctpt > start_ch and tptc < end_ch
+            else:
+                overlaps = start_ch <= ip_ch <= end_ch
+
+            if overlaps:
+                kept_indices.append(idx)
+
+        if not kept_indices:
+            return ip_df.iloc[0:0].copy()
+        return ip_df.loc[kept_indices].copy()
+
     def _draw_curve_table(
         self,
         msp: Any,
@@ -5325,6 +5438,8 @@ class PlanDrawer:
         x: float,
         y: float,
         anno_scale: float,
+        start_ch: Optional[float] = None,
+        end_ch: Optional[float] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Curve Details Table on the sheet.
 
@@ -5346,7 +5461,12 @@ class PlanDrawer:
           15. Maximum Speed(Kmph)
           16. Compensated Grade (1 IN N)
         """
-        valid_rows = [r for _, r in ip_df.iterrows() if float(r.get("radius_m", 0)) > 0]
+        filtered_df = (
+            self._filter_curves_for_sheet(ip_df, start_ch, end_ch)
+            if (start_ch is not None and end_ch is not None)
+            else ip_df
+        )
+        valid_rows = [r for _, r in filtered_df.iterrows() if float(r.get("radius_m", 0) or 0) > 0]
         if not valid_rows:
             return
 

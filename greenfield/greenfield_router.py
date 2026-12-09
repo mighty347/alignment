@@ -205,12 +205,32 @@ def _stage_bundle_dataframes(
         "gradient_excel_path": None,
         "station_excel_path": None,
         "bridge_excel_path": None,
+        "row_excel_path": None,
     }
 
     if not bundle.band_points_df.empty:
         lsec_csv = staging_dir / "db_lsection_band_points.csv"
         bundle.band_points_df.to_csv(lsec_csv, index=False)
         staged["lsection_excel_path"] = str(lsec_csv)
+
+        row_col = next(
+            (
+                col
+                for col in ["landRequirement", "land_requirement", "desired_la", "desiredLa", "desired_land", "Desired LA"]
+                if col in bundle.band_points_df.columns
+            ),
+            None,
+        )
+        if row_col is not None and "chainage_m" in bundle.band_points_df.columns:
+            row_df = pd.DataFrame({
+                "Chainage": pd.to_numeric(bundle.band_points_df["chainage_m"], errors="coerce"),
+                "Desired LA": pd.to_numeric(bundle.band_points_df[row_col], errors="coerce"),
+            }).dropna()
+            row_df = row_df[row_df["Desired LA"] >= 0].sort_values("Chainage").drop_duplicates("Chainage")
+            if not row_df.empty:
+                row_csv = staging_dir / "db_row_schedule.csv"
+                row_df.to_csv(row_csv, index=False)
+                staged["row_excel_path"] = str(row_csv)
 
     if not bundle.curves_df.empty:
         curve_rows = []
@@ -309,6 +329,13 @@ def _build_greenfield_session_config(
     paths_cfg["gradient_excel_path"] = staged_paths["gradient_excel_path"]
     paths_cfg["station_excel_path"] = staged_paths["station_excel_path"]
     paths_cfg["bridge_list_path"] = staged_paths["bridge_excel_path"]
+    paths_cfg["row_excel_path"] = staged_paths.get("row_excel_path")
+
+    if staged_paths.get("row_excel_path"):
+        bound_cfg = cfg.setdefault("railway_boundary", {})
+        bound_cfg["enabled"] = True
+        bound_cfg["use_row_excel"] = True
+        bound_cfg["use_kml_boundary"] = False
 
     rail_cfg["gauge"] = pm.gauge or str(rail_cfg.get("gauge", "BG"))
     if payload.track_type is not None:

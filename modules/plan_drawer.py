@@ -255,13 +255,13 @@ class PlanTextCollisionManager:
                 lead_len = (formation_clearance + offset_raw + text_w) * anno_scale
                 end_cand = (px + lead_len * perp_dx, py + lead_len * perp_dy)
 
-                tx_cand = px + (formation_clearance + offset_raw) * perp_dx + (0.5 * anno_scale) * t_up_x
-                ty_cand = py + (formation_clearance + offset_raw) * perp_dy + (0.5 * anno_scale) * t_up_y
+                tx_cand = px + (formation_clearance + offset_raw) * perp_dx - (0.5 * anno_scale) * t_up_x
+                ty_cand = py + (formation_clearance + offset_raw) * perp_dy - (0.5 * anno_scale) * t_up_y
 
                 p1 = (tx_cand, ty_cand)
                 p2 = (tx_cand + text_w * math.cos(r_rad), ty_cand + text_w * math.sin(r_rad))
-                p3 = (p2[0] + text_h * t_up_x, p2[1] + text_h * t_up_y)
-                p4 = (p1[0] + text_h * t_up_x, p1[1] + text_h * t_up_y)
+                p3 = (p2[0] - text_h * t_up_x, p2[1] - text_h * t_up_y)
+                p4 = (p1[0] - text_h * t_up_x, p1[1] - text_h * t_up_y)
                 cand_poly = Polygon([p1, p2, p3, p4])
 
                 if self.is_clear(cand_poly):
@@ -278,13 +278,13 @@ class PlanTextCollisionManager:
 
         lead_len = (formation_clearance + fallback_offset + text_w) * anno_scale
         end_cand = (px + lead_len * perp_dx, py + lead_len * perp_dy)
-        tx_cand = px + (formation_clearance + fallback_offset) * perp_dx + (0.5 * anno_scale) * t_up_x
-        ty_cand = py + (formation_clearance + fallback_offset) * perp_dy + (0.5 * anno_scale) * t_up_y
+        tx_cand = px + (formation_clearance + fallback_offset) * perp_dx - (0.5 * anno_scale) * t_up_x
+        ty_cand = py + (formation_clearance + fallback_offset) * perp_dy - (0.5 * anno_scale) * t_up_y
 
         p1 = (tx_cand, ty_cand)
         p2 = (tx_cand + text_w * math.cos(r_rad), ty_cand + text_w * math.sin(r_rad))
-        p3 = (p2[0] + text_h * t_up_x, p2[1] + text_h * t_up_y)
-        p4 = (p1[0] + text_h * t_up_x, p1[1] + text_h * t_up_y)
+        p3 = (p2[0] - text_h * t_up_x, p2[1] - text_h * t_up_y)
+        p4 = (p1[0] - text_h * t_up_x, p1[1] - text_h * t_up_y)
         chosen_poly = Polygon([p1, p2, p3, p4])
         self.register_box(chosen_poly)
         return end_cand, (tx_cand, ty_cand), chosen_poly, r_deg, preferred_side
@@ -4474,6 +4474,7 @@ class PlanDrawer:
             return
 
         placed_boxes: list[Polygon] = []
+        seen_callouts: set[tuple[str, float]] = set()
         drawn_count = 0
         for _, br_row in bridge_df.iterrows():
             # Build case-insensitive, stripped column dictionary
@@ -4564,6 +4565,11 @@ class PlanDrawer:
                 type_part = f"{br_type}" if br_type else "CULVERT"
                 txt_callout = f"{prefix} {br_label} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
 
+            dedup_key = (br_label.upper() if br_label else txt_callout.upper(), round(ch, 2))
+            if dedup_key in seen_callouts:
+                continue
+            seen_callouts.add(dedup_key)
+
             fl_val, hfl_val, bed_val = self._extract_bridge_levels(row_dict, ch, valign_res=valign_res)
             level_parts: list[str] = []
             if fl_val is not None:
@@ -4650,14 +4656,14 @@ class PlanDrawer:
                     lead_len = (w_half + offset_raw + sh_len) * anno_scale
                     end_cand = (px + lead_len * perp_dx, py + lead_len * perp_dy)
 
-                    tx_cand = px + (w_half + offset_raw) * perp_dx + (0.5 * anno_scale) * t_up_x
-                    ty_cand = py + (w_half + offset_raw) * perp_dy + (0.5 * anno_scale) * t_up_y
+                    tx_cand = px + (w_half + offset_raw) * perp_dx - (0.5 * anno_scale) * t_up_x
+                    ty_cand = py + (w_half + offset_raw) * perp_dy - (0.5 * anno_scale) * t_up_y
 
                     th = callout_text_h
                     p1 = (tx_cand, ty_cand)
                     p2 = (tx_cand + sh_len * math.cos(r_rad), ty_cand + sh_len * math.sin(r_rad))
-                    p3 = (p2[0] + th * t_up_x, p2[1] + th * t_up_y)
-                    p4 = (p1[0] + th * t_up_x, p1[1] + th * t_up_y)
+                    p3 = (p2[0] - th * t_up_x, p2[1] - th * t_up_y)
+                    p4 = (p1[0] - th * t_up_x, p1[1] - th * t_up_y)
                     cand_poly = Polygon([p1, p2, p3, p4])
 
                     has_overlap = any(cand_poly.intersects(placed) for placed in placed_boxes)
@@ -4674,14 +4680,14 @@ class PlanDrawer:
                     lead_len = (w_half + fallback_offset + sh_len) * anno_scale
                     best_p_end = (px + lead_len * perp_dx, py + lead_len * perp_dy)
                     best_t_pos = (
-                        px + (w_half + fallback_offset) * perp_dx + (0.5 * anno_scale) * t_up_x,
-                        py + (w_half + fallback_offset) * perp_dy + (0.5 * anno_scale) * t_up_y,
+                        px + (w_half + fallback_offset) * perp_dx - (0.5 * anno_scale) * t_up_x,
+                        py + (w_half + fallback_offset) * perp_dy - (0.5 * anno_scale) * t_up_y,
                     )
                     th = callout_text_h
                     p1 = best_t_pos
                     p2 = (p1[0] + sh_len * math.cos(r_rad), p1[1] + sh_len * math.sin(r_rad))
-                    p3 = (p2[0] + th * t_up_x, p2[1] + th * t_up_y)
-                    p4 = (p1[0] + th * t_up_x, p1[1] + th * t_up_y)
+                    p3 = (p2[0] - th * t_up_x, p2[1] - th * t_up_y)
+                    p4 = (p1[0] - th * t_up_x, p1[1] - th * t_up_y)
                     chosen_poly = Polygon([p1, p2, p3, p4])
 
                 if chosen_poly is not None:
@@ -4704,7 +4710,7 @@ class PlanDrawer:
                 layer="STRUCTURES_PLAN",
                 color=self.COL_RED,
                 style="ESP_STYLE",
-                attachment_point=MTextEntityAlignment.BOTTOM_LEFT,
+                attachment_point=MTextEntityAlignment.TOP_LEFT,
                 bg_scale=1.05,
             )
 

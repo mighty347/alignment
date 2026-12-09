@@ -178,6 +178,13 @@ def _build_brownfield_session_config(
     paths_cfg["gradient_excel_path"] = staged_paths["gradient_excel_path"]
     paths_cfg["station_excel_path"] = staged_paths["station_excel_path"]
     paths_cfg["bridge_list_path"] = staged_paths["bridge_excel_path"]
+    paths_cfg["row_excel_path"] = staged_paths.get("row_excel_path")
+
+    if staged_paths.get("row_excel_path"):
+        bound_cfg = cfg.setdefault("railway_boundary", {})
+        bound_cfg["enabled"] = True
+        bound_cfg["use_row_excel"] = True
+        bound_cfg["use_kml_boundary"] = False
 
     rail_cfg["gauge"] = pm.gauge or str(rail_cfg.get("gauge", "BG"))
     rail_cfg["track_type"] = scope.value

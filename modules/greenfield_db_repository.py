@@ -406,7 +406,12 @@ def _build_bridges_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
         })
 
     df = pd.DataFrame(records, columns=columns)
-    return df.sort_values("Chainage", na_position="last").reset_index(drop=True)
+    df["_dedup_no"] = df["Bridge No"].astype(str).str.strip().str.upper()
+    df["_dedup_ch"] = pd.to_numeric(df["Chainage"], errors="coerce").round(2)
+    df = df.sort_values("Chainage", na_position="last").drop_duplicates(
+        subset=["_dedup_no", "_dedup_ch"], keep="first"
+    ).drop(columns=["_dedup_no", "_dedup_ch"]).reset_index(drop=True)
+    return df
 
 
 # ---------------------------------------------------------------------------

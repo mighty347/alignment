@@ -1120,6 +1120,15 @@ class CompositeDrawer:
                 if diff_col:
                     master_df["diff_rail_level_m"] = pd.to_numeric(s_df[diff_col], errors="coerce").astype(float)
 
+                level_cols = [
+                    "elevation_m",
+                    "formation_level_m",
+                    "proposed_rail_level_m",
+                    "existing_formation_level_m",
+                    "existing_rail_level_m",
+                ]
+                master_df = master_df.dropna(subset=level_cols, how="all").reset_index(drop=True)
+
                 # Project spatial coordinates from KML chainage
                 kml_df = chainage_result.dataframe
                 if "easting_m" in kml_df.columns and "northing_m" in kml_df.columns:

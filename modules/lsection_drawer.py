@@ -602,7 +602,10 @@ class LSectionDrawer:
             ch = float(r.get("chainage_m", 0.0))
             if ch < start_ch or ch > end_ch:
                 continue
-            egl = float(r.get("elevation_m", datum_elev))
+            raw_egl = r.get("elevation_m")
+            if raw_egl is None or not math.isfinite(float(raw_egl)):
+                continue
+            egl = float(raw_egl)
             px = origin_x + (ch - start_ch)
             py_egl = datum_y + (egl - datum_elev) * v_exagg
             egl_pts.append((px, py_egl))

@@ -3015,6 +3015,22 @@ class PlanDrawer:
 
         vip_df = self._resolve_vip_df(vip_df, valign_res)
 
+        # Draw Railway Boundary (Right-Of-Way)
+        if self.config.get("railway_boundary", {}).get("enabled", True):
+            self._draw_railway_boundary(
+                msp=msp,
+                get_pos_fn=_get_pos,
+                start_ch=start_ch,
+                end_ch=end_ch,
+                scale_factor=scale_factor,
+                anno_scale=1.0,
+                bridge_df=bridge_df,
+                valign_res=valign_res,
+                coord_transform_fn=transform_comp,
+                line_geom=reconstructed_line,
+                collision_mgr=collision_mgr,
+            )
+
         # Draw Curve Callouts & Tangent Point Flags
         if ip_df is not None and not ip_df.empty:
             self._draw_curve_callouts(

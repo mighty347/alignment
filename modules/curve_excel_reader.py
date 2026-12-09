@@ -249,6 +249,11 @@ class CurveExcelReader:
                 if cl_val <= 0 and tptc2 > tptc1:
                     cl_val = round(tptc2 - tptc1, 2)
 
+                if delta_deg <= 0 and radius_val > 0:
+                    eff_arc_len = max(0.0, cl_val - ls_val) if cl_val > 0 else (lc_val + ls_val)
+                    if eff_arc_len > 0:
+                        delta_deg = math.degrees(eff_arc_len / radius_val)
+
                 tangent_len = parse_radius_value(row.get(col_map.get("tangent_len", "")))
                 if tangent_len <= 0 and delta_deg > 0:
                     shift = (ls_val ** 2) / (24.0 * radius_val) if radius_val > 0 else 0.0
@@ -257,9 +262,25 @@ class CurveExcelReader:
                 shift_val = (ls_val ** 2) / (24.0 * radius_val) if radius_val > 0 else 0.0
 
                 cant_val = parse_radius_value(row.get(col_map.get("cant", "")))
+                rail_cfg = self.config.get("railway", {})
+                horiz_cfg = self.config.get("horizontal", {})
+                design_speed = float(rail_cfg.get("design_speed", 100.0))
+                max_cd_mm = float(horiz_cfg.get("max_cant_deficiency_mm", 75.0))
+                vmax_coeff = float(horiz_cfg.get("vmax_speed_coeff", 0.27))
+                vmax_step = float(horiz_cfg.get("vmax_round_step_kmh", 5.0))
+
                 speed_val = parse_radius_value(row.get(col_map.get("speed", "")))
                 if speed_val <= 0:
-                    speed_val = 160.0
+                    if radius_val > 0:
+                        raw_vmax = vmax_coeff * math.sqrt(radius_val * max(0.0, cant_val + max_cd_mm))
+                        stepped_vmax = math.floor(raw_vmax / vmax_step) * vmax_step if vmax_step > 0 else raw_vmax
+                        speed_val = min(design_speed, max(0.0, stepped_vmax))
+                    else:
+                        speed_val = design_speed
+
+                cant_factor = float(rail_cfg.get("cant_factor", 13.76))
+                eq_cant_mm = (cant_factor * (speed_val ** 2) / radius_val) if radius_val > 0 else 0.0
+                actual_cd_mm = round(max(0.0, eq_cant_mm - cant_val), 2)
 
                 # Apex / IP Chainage
                 apex_chainage_m = tptc1 + tangent_len
@@ -326,7 +347,7 @@ class CurveExcelReader:
                     "ctpc_chainage_m": round(tpcc2, 2),
                     "ctpt_chainage_m": round(tptc2, 2),
                     "cant_mm": cant_val,
-                    "actual_cd_mm": 75.0,
+                    "actual_cd_mm": actual_cd_mm,
                     "cant_excess_mm": 0.0,
                     "permissible_speed_kmph": speed_val,
                 }

@@ -361,13 +361,40 @@ def _build_stations_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(records, columns=columns).sort_values("chainage_m").reset_index(drop=True)
 
 
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    """Safely parse a JSON string or dict into a dictionary."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _first_non_empty(sources: list[dict[str, Any]], keys: list[str]) -> str:
+    """Return the first non-empty string value across candidate dicts and keys."""
+    for src in sources:
+        for key in keys:
+            val = src.get(key)
+            if val is not None and str(val).strip() and str(val).strip().lower() not in ("none", "null", "nan"):
+                return str(val).strip()
+    return ""
+
+
 def _build_bridges_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
     """Convert DB bridge/lsection/hydrology rows into CompositeDrawer bridge_df."""
     columns = [
         "Bridge No",
         "Bridge Name",
         "Chainage",
+        "Proposed Span",
         "Bridge Type",
+        "Configuration",
+        "Bridge Detail",
         "Status",
         "Bed Level",
         "HFL",
@@ -387,11 +414,49 @@ def _build_bridges_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
     for item in rows:
         ch_raw = item.get("lsection_chainage") or item.get("site_chainage")
         ch_m = _parse_chainage_to_meters(ch_raw)
+        meta = _parse_json_dict(item.get("metadataValues"))
+        notes = _parse_json_dict(item.get("site_notes"))
+
+        proposed_span = _first_non_empty(
+            [meta, notes],
+            ["spanArrangement", "spanConfiguration", "proposedSpan", "proposed_span", "span", "boxSize", "size"],
+        )
+        if not proposed_span:
+            cnt = _first_non_empty([meta, notes], ["cellCount", "spanCount", "numberOfSpans"])
+            sz = _first_non_empty([meta, notes], ["spanSize", "spanLength", "clearSpan"])
+            ht = _first_non_empty([meta, notes], ["boxHeight", "height"])
+            if cnt and sz and ht:
+                proposed_span = f"{cnt}x{sz}x{ht}m"
+            elif cnt and sz:
+                proposed_span = f"{cnt}x{sz}m"
+            elif sz:
+                proposed_span = f"{sz}m"
+
+        config_val = _first_non_empty(
+            [meta, notes],
+            ["configuration", "configration", "category", "bridgeCategory"],
+        )
+        if not config_val:
+            config_val = str(
+                item.get("bridge_type_category")
+                or item.get("bridge_category")
+                or item.get("bridgeStatus")
+                or "PROPOSED"
+            ).strip()
+
+        bridge_detail = _first_non_empty(
+            [meta, notes],
+            ["bridgeDetail", "bridge_detail", "detail", "details", "rdsoDrawing", "rdso", "remarks", "description"],
+        )
+
         records.append({
             "Bridge No": str(item.get("bridgeNumber") or "").strip(),
             "Bridge Name": str(item.get("bridge_name") or item.get("site_name") or "").strip(),
             "Chainage": ch_m if ch_m is not None else np.nan,
+            "Proposed Span": proposed_span,
             "Bridge Type": str(item.get("bridge_type_name") or item.get("bridge_type_code") or "").strip(),
+            "Configuration": config_val.upper() if config_val else "PROPOSED",
+            "Bridge Detail": bridge_detail,
             "Status": str(item.get("bridgeStatus") or "PROPOSED").strip(),
             "Bed Level": _safe_float(item.get("bedLevel")),
             "HFL": _safe_float(item.get("hfl")),
@@ -743,8 +808,11 @@ class GreenfieldDBRepository:
                 b."bridgeStatus",
                 s.name                  AS site_name,
                 s.chainage              AS site_chainage,
+                s.notes                 AS site_notes,
                 bt.code                 AS bridge_type_code,
                 bt.name                 AS bridge_type_name,
+                bt.category             AS bridge_category,
+                bt."bridgeCategory"     AS bridge_type_category,
                 ls.chainage             AS lsection_chainage,
                 ls."bedLevel",
                 ls.hfl,

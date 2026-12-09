@@ -249,7 +249,8 @@ def _stage_bundle_dataframes(
                 "Total Circular length": float(row["total_length_m"]),
                 "Tangent Length": 0.0,
                 "Cant": float(row["cant_mm"]),
-                "Speed Potential": default_design_speed_kmh,
+                "Direction": str(row.get("direction", "RHS") or "RHS").strip().upper(),
+                "Speed Potential": None,
             })
         curve_xlsx = staging_dir / "db_curves.xlsx"
         with pd.ExcelWriter(curve_xlsx, engine="openpyxl") as writer:

@@ -3095,7 +3095,7 @@ class PlanDrawer:
         sheet_curve_df = self._filter_curves_for_sheet(ip_df, start_ch, end_ch)
         curve_table_w = 0.0
         if not sheet_curve_df.empty:
-            curve_table_w = sum([14.0, 14.0, 22.0, 22.0, 22.0, 22.0, 20.0, 16.0, 18.0, 18.0, 16.0, 20.0, 20.0, 20.0, 18.0, 20.0])
+            curve_table_w = sum([14.0, 14.0, 22.0, 22.0, 22.0, 22.0, 20.0, 16.0, 18.0, 18.0, 16.0, 20.0, 20.0, 20.0, 18.0])
             self._draw_curve_table(
                 msp=msp,
                 ip_df=sheet_curve_df,
@@ -5508,7 +5508,6 @@ class PlanDrawer:
             ["Tangent", "length (in m)"],
             ["Length of", "curve (in m)"],
             ["Maximum", "Speed(Kmph)"],
-            ["Compensated", "Grade"],
         ]
 
         col_widths_base = [
@@ -5527,7 +5526,6 @@ class PlanDrawer:
             20.0,  # Tangent length (in m)
             20.0,  # Length of curve (in m)
             18.0,  # Maximum Speed(Kmph)
-            20.0,  # Compensated Grade
         ]
 
         col_w = [w * anno_scale for w in col_widths_base]
@@ -5643,7 +5641,6 @@ class PlanDrawer:
             ls_str = f"{int(round(ls))}" if abs(ls - round(ls)) < 0.01 else f"{ls:.2f}"
             ca_str = f"{int(round(ca))}" if abs(ca - round(ca)) < 0.01 else f"{ca:.2f}"
             speed_str = f"{int(round(v_max))}"
-            comp_grade_str = self._get_compensated_grade(deg)
 
             vals = [
                 c_no,
@@ -5661,7 +5658,6 @@ class PlanDrawer:
                 f"{t_len:.3f}",
                 f"{cl:.3f}",
                 speed_str,
-                comp_grade_str,
             ]
 
             row_mid_y = ry - (row_h / 2.0)

@@ -27,7 +27,7 @@ curve_standards:
   cant_round_step_mm: 5.0             # IRPWM equilibrium/actual cant rounding increment (mm)
   high_speed_threshold_kmh: 120.0     # Speed threshold dividing rate-of-gain coefficients (km/h)
   cant_rate_coeff_high_speed: 0.0056  # Transition rate coeff for V >= high_speed_threshold_kmh (55 mm/s)
-  cant_rate_coeff_normal_speed: 0.008 # Transition rate coeff for V < high_speed_threshold_kmh (35 mm/s)
+  cant_rate_coeff_normal_speed: 0.0056 # Transition rate coeff for V < high_speed_threshold_kmh (always 0.0056)
   cant_gradient_transition_factor: 0.72 # Desirable cant gradient 1 in 720 factor (0.72 * Ca)
   min_transition_length_m: 20.0       # IRPWM minimum standard transition length (m)
   transition_round_step_m: 10.0       # IR Curve Calculation Sheet transition round-up increment (m)

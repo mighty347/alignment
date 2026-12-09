@@ -5988,30 +5988,12 @@ class PlanDrawer:
             if not br_type:
                 br_type = "CULVERT"
 
-            # Configuration / Classification (MINOR, MAJOR, RUB, ROB, LC)
-            config_class = ""
-            for key in ["configration", "configuration", "category", "status"]:
-                if key in row_dict and pd.notna(row_dict[key]):
-                    config_class = str(row_dict[key]).strip().upper()
-                    break
-            if not config_class:
-                config_class = "PROPOSED"
-
-            # Bridge Detail
-            detail_str = ""
-            for key in ["bridge detail", "bridge_detail", "detail", "details"]:
-                if key in row_dict and pd.notna(row_dict[key]):
-                    detail_str = str(row_dict[key]).strip()
-                    break
-
             valid_rows.append({
                 "s_no": str(len(valid_rows) + 1),
                 "br_no": br_no if br_no else f"BR-{len(valid_rows) + 1}",
                 "chainage_m": ch,
                 "span": span_str if span_str else "-",
                 "type_desc": br_type,
-                "config": config_class,
-                "detail": detail_str if detail_str else "-",
             })
 
         if not valid_rows:
@@ -6023,11 +6005,9 @@ class PlanDrawer:
             ["Chainage", "(in m)"],
             ["Proposed", "Span"],
             ["Bridge", "Type"],
-            ["Config-", "uration"],
-            ["Bridge", "Detail"],
         ]
 
-        min_col_widths = [10.0, 18.0, 20.0, 24.0, 24.0, 20.0, 35.0]
+        min_col_widths = [10.0, 18.0, 20.0, 24.0, 24.0]
 
         # Automatically calculate each column's width based on content character lengths
         col_widths_base = []
@@ -6040,8 +6020,6 @@ class PlanDrawer:
                     f"{br['chainage_m']:.3f}",
                     br["span"],
                     br["type_desc"],
-                    br["config"],
-                    br["detail"],
                 ]
                 max_chars = max(max_chars, len(str(vals_raw[idx_col])))
 
@@ -6145,8 +6123,6 @@ class PlanDrawer:
                 f"{br['chainage_m']:.3f}",
                 br["span"],
                 br["type_desc"],
-                br["config"],
-                br["detail"],
             ]
 
             row_mid_y = ry - (row_h / 2.0)

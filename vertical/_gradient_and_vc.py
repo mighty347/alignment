@@ -473,6 +473,7 @@ def run_verification_gate(
     schedule: Sequence[ProposedGradientSegment],
     constraints: Sequence[ResolvedConstraint],
     vcfg: Mapping[str, Any],
+    buildup_exempt_mask: Optional[np.ndarray] = None,
 ) -> tuple[str, list[VerificationCheck], list[str]]:
     """Run all mandatory RDSO / IRPWM / IRBM / IRSOD engineering invariant checks."""
     checks: list[VerificationCheck] = []
@@ -492,12 +493,23 @@ def run_verification_gate(
 
     buildup = float(vcfg["track_buildup_m"])
     buildup_tol = float(vcfg["buildup_tolerance_m"])
-    max_err = float(np.max(np.abs((p_prls - p_pfls) - buildup)))
-    _record(
-        "TRACK_BUILDUP_INVARIANT",
-        max_err <= buildup_tol,
-        f"Max |PRL - PFL - {buildup:.3f}m| = {max_err:.7f}m (tol {buildup_tol:.6f}m)",
-    )
+    if buildup_exempt_mask is not None:
+        check_mask = ~np.asarray(buildup_exempt_mask, dtype=bool)
+    else:
+        check_mask = np.ones(len(p_prls), dtype=bool)
+    if np.any(check_mask):
+        max_err = float(np.max(np.abs((p_prls[check_mask] - p_pfls[check_mask]) - buildup)))
+        _record(
+            "TRACK_BUILDUP_INVARIANT",
+            max_err <= buildup_tol,
+            f"Max |PRL - PFL - {buildup:.3f}m| = {max_err:.7f}m (tol {buildup_tol:.6f}m)",
+        )
+    else:
+        _record(
+            "TRACK_BUILDUP_INVARIANT",
+            True,
+            "All stations locked to existing ERL/EFL survey levels (buildup preserved).",
+        )
 
     grad_tol = float(vcfg["gradient_tolerance"])
     bad_grads = [

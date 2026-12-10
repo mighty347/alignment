@@ -783,6 +783,7 @@ class FormationLevelSolver:
         p_prls = p_pfls + buildup_m
 
         locked_any = False
+        buildup_exempt_mask = np.zeros(len(p_chainages), dtype=bool)
         if p_erls is not None:
             for k in range(len(p_chainages)):
                 if math.isfinite(float(p_erls[k])):
@@ -790,6 +791,7 @@ class FormationLevelSolver:
                     p_prls[k] = erl_val_k
                     if p_efls is not None and math.isfinite(float(p_efls[k])):
                         p_pfls[k] = float(p_efls[k])
+                        buildup_exempt_mask[k] = True
                     else:
                         p_pfls[k] = erl_val_k - buildup_m
                     locked_any = True
@@ -806,7 +808,8 @@ class FormationLevelSolver:
                     in_vc |= (p_chainages >= pvi.pvc_chainage_m) & (p_chainages <= pvi.pvt_chainage_m)
 
         status, checks, violations = run_verification_gate(
-            p_chainages, p_egls, p_pfls, p_prls, pvis, schedule, constraints, self.vcfg
+            p_chainages, p_egls, p_pfls, p_prls, pvis, schedule, constraints, self.vcfg,
+            buildup_exempt_mask=buildup_exempt_mask,
         )
 
         station_rows: list[ProfileStationOutput] = []

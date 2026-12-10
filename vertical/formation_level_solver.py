@@ -545,6 +545,7 @@ class FormationLevelSolver:
             mode, p_chainages, p_egls, p_pfls, p_slopes, in_vc,
             pvis, schedule, resolved_constraints, warnings, ruling_grad,
             p_erls=p_erls, p_efls=p_efls,
+            horizontal_curves=horizontal_curves, station_zones=all_zones,
         )
 
     def design_from_pfl(
@@ -589,6 +590,7 @@ class FormationLevelSolver:
             "PFL_DRIVEN_GRADIENT", p_chainages, p_egls, p_pfls, p_slopes, in_vc,
             pvis, schedule, resolved_constraints, [], ruling_grad,
             p_erls=p_erls, p_efls=p_efls,
+            horizontal_curves=horizontal_curves, station_zones=all_zones,
         )
 
     def _merge_inputs(
@@ -771,6 +773,8 @@ class FormationLevelSolver:
         ruling_grad: float,
         p_erls: Optional[np.ndarray] = None,
         p_efls: Optional[np.ndarray] = None,
+        horizontal_curves: Sequence[HorizontalCurveInterval] = (),
+        station_zones: Sequence[StationZone] = (),
     ) -> FormationLevelResult:
         """Compute PRL, Cut/Fill, station rows, and run the Engineering Verification Gate."""
         buildup_m = float(self.vcfg["track_buildup_m"])
@@ -778,6 +782,7 @@ class FormationLevelSolver:
         p_pfls = p_pfls.copy()
         p_prls = p_pfls + buildup_m
 
+        locked_any = False
         if p_erls is not None:
             for k in range(len(p_chainages)):
                 if math.isfinite(float(p_erls[k])):
@@ -787,6 +792,18 @@ class FormationLevelSolver:
                         p_pfls[k] = float(p_efls[k])
                     else:
                         p_pfls[k] = erl_val_k - buildup_m
+                    locked_any = True
+
+        if locked_any and len(p_chainages) >= 2:
+            seg_slopes = np.diff(p_pfls) / np.diff(p_chainages)
+            p_slopes = np.append(seg_slopes, seg_slopes[-1])
+            pvis, schedule = extract_pvis_and_gradients_from_pfl(
+                p_chainages, p_pfls, ruling_grad, horizontal_curves, station_zones, self.vcfg
+            )
+            in_vc = np.zeros(len(p_chainages), dtype=bool)
+            for pvi in pvis:
+                if pvi.vc_length_m > 0.0:
+                    in_vc |= (p_chainages >= pvi.pvc_chainage_m) & (p_chainages <= pvi.pvt_chainage_m)
 
         status, checks, violations = run_verification_gate(
             p_chainages, p_egls, p_pfls, p_prls, pvis, schedule, constraints, self.vcfg

@@ -148,17 +148,22 @@ def _synthesize_kml_from_band_points(band_points_df: pd.DataFrame, target_path: 
     coords: list[str] = []
     if not band_points_df.empty and "easting_m" in band_points_df.columns and "northing_m" in band_points_df.columns:
         try:
+            import math
             import pyproj
             transformer = pyproj.Transformer.from_crs("EPSG:32645", "EPSG:4326", always_xy=True)
             for _, r in band_points_df.sort_values("chainage_m").iterrows():
                 e = float(r["easting_m"])
                 n = float(r["northing_m"])
+                if not (math.isfinite(e) and math.isfinite(n)) or (abs(e) < 1e-3 and abs(n) < 1e-3):
+                    continue
                 lon, lat = transformer.transform(e, n)
-                coords.append(f"{lon:.7f},{lat:.7f},0")
+                if math.isfinite(lon) and math.isfinite(lat):
+                    coords.append(f"{lon:.7f},{lat:.7f},0")
         except Exception:
             coords = []
 
-    if not coords:
+    if len(coords) < 2:
+        coords = []
         lon0 = 87.500000
         lat0 = 22.000000
         chs = (

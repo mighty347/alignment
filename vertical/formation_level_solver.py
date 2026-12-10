@@ -775,7 +775,18 @@ class FormationLevelSolver:
         """Compute PRL, Cut/Fill, station rows, and run the Engineering Verification Gate."""
         buildup_m = float(self.vcfg["track_buildup_m"])
         level_thr = float(self.vcfg["level_gradient_threshold"])
+        p_pfls = p_pfls.copy()
         p_prls = p_pfls + buildup_m
+
+        if p_erls is not None:
+            for k in range(len(p_chainages)):
+                if math.isfinite(float(p_erls[k])):
+                    erl_val_k = float(p_erls[k])
+                    p_prls[k] = erl_val_k
+                    if p_efls is not None and math.isfinite(float(p_efls[k])):
+                        p_pfls[k] = float(p_efls[k])
+                    else:
+                        p_pfls[k] = erl_val_k - buildup_m
 
         status, checks, violations = run_verification_gate(
             p_chainages, p_egls, p_pfls, p_prls, pvis, schedule, constraints, self.vcfg

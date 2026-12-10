@@ -611,11 +611,14 @@ class ESPDrawer:
         # ── Vertical Grid Lines (10m Blue Lines from Datum to EGL) ────────
         ch_10m = start_ch
         end_ch = start_ch + (draw_length_mm / 1000.0) * self.h_scale
+        valid_egl_mask = ~np.isnan(egl) if len(egl) > 0 else np.array([], dtype=bool)
+        if np.any(valid_egl_mask & (egl != 0.0)):
+            valid_egl_mask = valid_egl_mask & (egl != 0.0)
         while ch_10m <= end_ch + 0.001:
-            if len(chainages) > 0 and len(egl) > 0:
-                egl_val = float(np.interp(ch_10m, chainages, egl))
+            if len(chainages) > 0 and np.any(valid_egl_mask):
+                egl_val = float(np.interp(ch_10m, chainages[valid_egl_mask], egl[valid_egl_mask]))
                 # Skip invalid 0.0 values (typically caused by DEM missing data at edges)
-                if egl_val != 0.0:
+                if egl_val != 0.0 and not math.isnan(egl_val):
                     x = self._ch_to_x(ch_10m, origin_x, start_ch=start_ch)
                     y_egl = self._elev_to_y(egl_val, datum_elev, origin_y)
                     
@@ -657,10 +660,11 @@ class ESPDrawer:
 
 
         # ── EGL polyline (black / dark blue ground line) ────────────────────
+        has_nonzero_egl = bool(len(egl) > 0 and np.any(~np.isnan(egl) & (egl != 0.0)))
         egl_pts = [
             (self._ch_to_x(c, origin_x, start_ch=start_ch), self._elev_to_y(e, datum_elev, origin_y))
             for c, e in zip(chainages, egl)
-            if not np.isnan(e)
+            if not np.isnan(e) and (not has_nonzero_egl or e != 0.0)
         ]
         if egl_pts:
             msp.add_lwpolyline(
@@ -2677,7 +2681,7 @@ class ESPDrawer:
         data_origin_y = margin_bot + data_band_h
         profile_origin_y = data_origin_y
 
-        valid_egl = [e for e in egl if e != 0.0]
+        valid_egl = [e for e in egl if not np.isnan(e) and e != 0.0]
         start_egl = float(valid_egl[0]) if valid_egl else 0.0
         datum_elev = math.floor((start_egl - 20.0) / 5.0) * 5.0
 
@@ -2781,7 +2785,7 @@ class ESPDrawer:
                 dxf_out_alt = self.outputs_dir / "longitudinal_section.dxf"
                 pdf_out = self.outputs_dir / "engineering_scale_plan.pdf"
 
-                egl_all = df["elevation_m"].fillna(0).values
+                egl_all = pd.to_numeric(df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in df.columns else np.full(len(chainages_all), np.nan)
                 fl_all = df["formation_level_m"].fillna(0).values
 
                 meta = self._render_sheet(
@@ -2825,7 +2829,7 @@ class ESPDrawer:
                         continue
 
                     chainages_c = df_chunk["chainage_m"].values
-                    egl_c = df_chunk["elevation_m"].fillna(0).values
+                    egl_c = pd.to_numeric(df_chunk["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in df_chunk.columns else np.full(len(chainages_c), np.nan)
                     fl_c = df_chunk["formation_level_m"].fillna(0).values
 
                     vip_c = None
@@ -2988,7 +2992,7 @@ class ESPDrawer:
         diff       = prl - erl
 
         # ── Middle Section: Surface Elevation Profile View (EGL ground line, PFL line, DATUM, Blue fill) ──
-        valid_egl = [e for e in egl if e != 0.0]
+        valid_egl = [e for e in egl if not np.isnan(e) and e != 0.0]
         start_egl = float(valid_egl[0]) if valid_egl else 0.0
         datum_elev = math.floor((start_egl - 20.0) / 5.0) * 5.0
 
@@ -3252,8 +3256,8 @@ class ESPDrawer:
 
             if profile_df is not None and not profile_df.empty and "chainage_m" in profile_df.columns:
                 ch_all  = profile_df["chainage_m"].values
-                egl_all = profile_df["elevation_m"].fillna(0).values if "elevation_m" in profile_df.columns else np.zeros(len(ch_all))
-                fl_all  = profile_df["formation_level_m"].fillna(0).values if "formation_level_m" in profile_df.columns else egl_all.copy()
+                egl_all = pd.to_numeric(profile_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in profile_df.columns else np.full(len(ch_all), np.nan)
+                fl_all  = profile_df["formation_level_m"].fillna(0).values if "formation_level_m" in profile_df.columns else np.nan_to_num(egl_all, nan=0.0)
                 total_length_m = float(ch_all[-1]) if len(ch_all) > 0 else total_length_m
             else:
                 interval_m = float(self.config.get("chainage", {}).get("interval_m", 20.0))

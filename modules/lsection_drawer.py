@@ -278,8 +278,8 @@ class LSectionDrawer:
                 "Generating complete continuous L-Section profile (0.0 m to %.1f m)...",
                 total_length_m
             )
-            egl_all = profile_df["elevation_m"].fillna(0).values if "elevation_m" in profile_df.columns else np.zeros(len(ch_all))
-            fl_all = profile_df["formation_level_m"].fillna(0).values if "formation_level_m" in profile_df.columns else egl_all.copy()
+            egl_all = pd.to_numeric(profile_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in profile_df.columns else np.full(len(ch_all), np.nan)
+            fl_all = profile_df["formation_level_m"].fillna(0).values if "formation_level_m" in profile_df.columns else np.nan_to_num(egl_all, nan=0.0)
 
             try:
                 complete_meta = esp_dr._render_sheet(
@@ -330,8 +330,8 @@ class LSectionDrawer:
                     continue
 
                 ch_c = sheet_prof_df["chainage_m"].values
-                egl_c = sheet_prof_df["elevation_m"].fillna(0).values if "elevation_m" in sheet_prof_df.columns else np.zeros(len(ch_c))
-                fl_c = sheet_prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in sheet_prof_df.columns else egl_c.copy()
+                egl_c = pd.to_numeric(sheet_prof_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in sheet_prof_df.columns else np.full(len(ch_c), np.nan)
+                fl_c = sheet_prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in sheet_prof_df.columns else np.nan_to_num(egl_c, nan=0.0)
 
                 sheet_vip_df = None
                 if vip_df is not None and not vip_df.empty:
@@ -478,11 +478,20 @@ class LSectionDrawer:
         total_len_m = max(1.0, end_ch - start_ch)
 
         # 1. Datum Calculation
-        egl_vals = prof_df["elevation_m"].fillna(0).values if "elevation_m" in prof_df.columns else np.zeros(len(prof_df))
-        pfl_vals = prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in prof_df.columns else egl_vals.copy()
+        egl_vals = pd.to_numeric(prof_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in prof_df.columns else np.full(len(prof_df), np.nan)
+        pfl_vals = prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in prof_df.columns else np.nan_to_num(egl_vals, nan=0.0)
 
-        min_elev = min(np.min(egl_vals), np.min(pfl_vals)) if len(egl_vals) > 0 else 100.0
-        max_elev = max(np.max(egl_vals), np.max(pfl_vals)) if len(egl_vals) > 0 else 150.0
+        finite_egl = egl_vals[np.isfinite(egl_vals)]
+        finite_pfl = pfl_vals[np.isfinite(pfl_vals)]
+        if len(finite_egl) > 0 and len(finite_pfl) > 0:
+            min_elev = min(float(np.min(finite_egl)), float(np.min(finite_pfl)))
+            max_elev = max(float(np.max(finite_egl)), float(np.max(finite_pfl)))
+        elif len(finite_egl) > 0:
+            min_elev, max_elev = float(np.min(finite_egl)), float(np.max(finite_egl))
+        elif len(finite_pfl) > 0:
+            min_elev, max_elev = float(np.min(finite_pfl)), float(np.max(finite_pfl))
+        else:
+            min_elev, max_elev = 100.0, 150.0
 
         datum_elev = math.floor((min_elev - 5.0) / 10.0) * 10.0
         elev_range = max(15.0, (max_elev - datum_elev) + 8.0)
@@ -512,7 +521,7 @@ class LSectionDrawer:
         has_hgeom = (ip_df is not None and not ip_df.empty)
         has_cutfill = (len(egl_vals) > 0 and len(pfl_vals) > 0 and np.any(pfl_vals != 0.0))
         has_pfl = (len(pfl_vals) > 0 and np.any(pfl_vals != 0.0))
-        has_egl = (len(egl_vals) > 0 and np.any(egl_vals != 0.0))
+        has_egl = bool(len(egl_vals) > 0 and np.any(np.isfinite(egl_vals) & (egl_vals != 0.0)))
 
         availability_map = {
             "VERTICAL GEOMETRY": has_vgeom,
@@ -653,12 +662,19 @@ class LSectionDrawer:
             px = origin_x + (s_ch - start_ch)
             row_match = prof_df[(prof_df["chainage_m"] >= s_ch - 0.5) & (prof_df["chainage_m"] <= s_ch + 0.5)]
 
+            valid_egl_mask = np.isfinite(egl_vals)
             if not row_match.empty:
                 r0 = row_match.iloc[0]
-                egl_val = float(r0.get("elevation_m", 0.0))
+                raw_egl_val = r0.get("elevation_m")
+                if raw_egl_val is not None and not pd.isna(raw_egl_val) and math.isfinite(float(raw_egl_val)):
+                    egl_val = float(raw_egl_val)
+                elif np.any(valid_egl_mask):
+                    egl_val = float(np.interp(s_ch, prof_df["chainage_m"].values[valid_egl_mask], egl_vals[valid_egl_mask]))
+                else:
+                    egl_val = 0.0
                 pfl_val = float(r0.get("formation_level_m", egl_val))
             else:
-                egl_val = float(np.interp(s_ch, prof_df["chainage_m"].values, egl_vals))
+                egl_val = float(np.interp(s_ch, prof_df["chainage_m"].values[valid_egl_mask], egl_vals[valid_egl_mask])) if np.any(valid_egl_mask) else 0.0
                 pfl_val = float(np.interp(s_ch, prof_df["chainage_m"].values, pfl_vals))
             prl = pfl_val + self.track_buildup_m
             cut_fill = pfl_val - egl_val

@@ -488,8 +488,8 @@ class CompositeDrawer:
                     sheet_prof_df = profile_df.copy()
 
                 ch_c = sheet_prof_df["chainage_m"].values
-                egl_c = sheet_prof_df["elevation_m"].fillna(0).values if "elevation_m" in sheet_prof_df.columns else np.zeros(len(ch_c))
-                fl_c = sheet_prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in sheet_prof_df.columns else egl_c.copy()
+                egl_c = pd.to_numeric(sheet_prof_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in sheet_prof_df.columns else np.full(len(ch_c), np.nan)
+                fl_c = sheet_prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in sheet_prof_df.columns else np.nan_to_num(egl_c, nan=0.0)
 
                 vip_c = pd.DataFrame()
                 if valign_res is not None and hasattr(valign_res, "vip_dataframe") and valign_res.vip_dataframe is not None:
@@ -585,7 +585,7 @@ class CompositeDrawer:
                 )
 
                 # Datum Calculation
-                valid_egl = [e for e in egl_c if e != 0.0]
+                valid_egl = [e for e in egl_c if not np.isnan(e) and e != 0.0]
                 start_egl = float(valid_egl[0]) if valid_egl else 0.0
                 if self.template:
                     datum_elev = self.template.calculate_datum_elevation(start_egl)

@@ -290,7 +290,7 @@ def _execute_brownfield_composite_job(
         session_dir.mkdir(parents=True, exist_ok=True)
 
         brownfield_job_manager.emit_event(job_id, "status", {"status": "processing", "progress_percent": 10})
-        bundle = repo.fetch_version_bundle(payload.version_id)
+        bundle = repo.load_version_bundle(payload.version_id)
 
         active_template = payload.template
         if active_template and isinstance(active_template, dict):
@@ -408,7 +408,7 @@ async def preview_brownfield_composite(
     try:
         clean_id = _validate_uuid(version_id, "version_id")
         repo = _create_repository(BASE_CONFIG)
-        bundle = await asyncio.to_thread(repo.fetch_version_bundle, clean_id)
+        bundle = await asyncio.to_thread(repo.load_version_bundle, clean_id)
     except ValueError as err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err)) from err
     except VersionNotFoundError as err:

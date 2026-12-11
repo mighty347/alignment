@@ -257,6 +257,7 @@ def _serialize_calculated_alignment(calculated: CalculatedAlignment, start_chain
         "curves": [asdict(c) for c in calculated.curves],
         "tangent_points": [asdict(tp) for tp in calculated.tangent_points],
         "critical_stations": calculated.critical_stations,
+        "warnings": list(calculated.summary.get("warnings", [])),
     }
 
 
@@ -490,6 +491,7 @@ class CalculateGeometryRequest(BaseModel):
     control_points: List[Tuple[float, float]] = Field(min_length=2)
     curve_specs: Optional[dict[str, dict[str, Any]]] = None
     start_chainage_m: float = 0.0
+    auto_clamp_to_headroom: bool = True
 
 
 CalculateGeometryRequest.model_rebuild()
@@ -505,6 +507,7 @@ def calculate_geometry(request: CalculateGeometryRequest) -> dict[str, Any]:
             request.control_points,
             curve_specs=specs,
             start_chainage_m=request.start_chainage_m,
+            auto_clamp_to_headroom=request.auto_clamp_to_headroom,
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc

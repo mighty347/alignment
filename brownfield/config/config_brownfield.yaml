@@ -70,6 +70,17 @@ drawing:
   profile_elevation_grid_interval_m: 5.0
   font_name: "arial.ttf"
   font_width_factor: 1.0
+  plan_rendering:
+    chord_deviation_tol_mm: 0.25
+    chord_check_step_m: 25.0
+    chainage_label_height_mm: 3.0
+    flip_out_of_bounds_labels: true
+    clip_overlays_to_plan_viewport: true
+    overlay_sample_step_m: 25.0
+    overlay_label_height_mm: 2.2
+    overlay_label_offset_mm: 2.5
+    bridge_table_max_height_ratio: 0.38
+    bridge_table_min_row_height_mm: 3.0
 
 s3:
   enabled: true

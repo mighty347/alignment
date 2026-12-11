@@ -373,6 +373,17 @@ drawing:
   plan_bridge_junction_tick_len_mm: 0.8 # mm — Intermediate return length at existing/proposed junction
   plan_bridge_wing_angle_deg: 45.0    # Degrees — Splay angle of wing walls
   plan_bridge_formation_clearance_mm: 2.5 # mm — Extension beyond outer track centerlines
+  plan_rendering:
+    chord_deviation_tol_mm: 0.25      # Max chord deviation before falling back to KML polyline
+    chord_check_step_m: 25.0          # Sampling interval (m) when checking tangent chord deviation
+    chainage_label_height_mm: 3.0     # Chainage tick label text height (mm)
+    flip_out_of_bounds_labels: true   # Flip labels to opposite track side if outside plan viewport
+    clip_overlays_to_plan_viewport: true
+    overlay_sample_step_m: 25.0
+    overlay_label_height_mm: 2.2
+    overlay_label_offset_mm: 2.5
+    bridge_table_max_height_ratio: 0.38
+    bridge_table_min_row_height_mm: 3.0
 
   # Sheet & Sidebar Dimensions & Styling
   sheet_height_mm: 915.0              # 915 mm sheet height (gives exactly 4575.0 m modelspace bounds with 5.0 scale)

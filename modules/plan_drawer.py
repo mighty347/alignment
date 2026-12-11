@@ -301,7 +301,7 @@ class PlanTextCollisionManager:
                     if self.viewport_bounds is not None:
                         vx0, vy0, vx1, vy1 = self.viewport_bounds
                         minx, miny, maxx, maxy = cand_poly.bounds
-                        overshoot = max(0.0, vx0 - minx) + max(0.0, miny - vy0) + max(0.0, maxx - vx1) + max(0.0, vy1 - maxy)
+                        overshoot = max(0.0, vx0 - minx) + max(0.0, vy0 - miny) + max(0.0, maxx - vx1) + max(0.0, maxy - vy1)
                     score = overshoot * 1000.0 + overlap_area
                     if best_any is None or score < best_any[0]:
                         best_any = (score, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
@@ -2940,19 +2940,46 @@ class PlanDrawer:
         valid_curves.sort(key=lambda x: x[0])
 
         # ── 1. Render Piecewise Track Geometry (Tangents, Clothoid Spirals, Native CAD ARCs) ──
-        curr_ch = start_ch
-        for tptc, tpcc, ctpc, ctpt, rad, is_right_turn in valid_curves:
-            # 1. Straight Tangent Section (Single clean line without segmentation)
-            t_s = max(curr_ch, start_ch)
-            t_e = min(tptc, end_ch)
-            if t_s < t_e:
-                p_tan_s = _get_pos(t_s)[:2]
-                p_tan_e = _get_pos(t_e)[:2]
+        from modules.corridor_mode_config import PlanRenderingPolicy
+
+        render_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+
+        def _draw_tangent_or_curve_fallback(t_s_ch: float, t_e_ch: float) -> None:
+            if t_s_ch >= t_e_ch:
+                return
+            p_tan_s = _get_pos(t_s_ch)[:2]
+            p_tan_e = _get_pos(t_e_ch)[:2]
+            dx_c = p_tan_e[0] - p_tan_s[0]
+            dy_c = p_tan_e[1] - p_tan_s[1]
+            chord_len = math.hypot(dx_c, dy_c)
+            step_m = max(1.0, render_policy.chord_check_step_m)
+            n_check = max(3, int((t_e_ch - t_s_ch) / step_m) + 1)
+            check_chs = np.linspace(t_s_ch, t_e_ch, n_check)
+            pts_check = [_get_pos(float(c))[:2] for c in check_chs]
+            max_dev = 0.0
+            if chord_len > 1e-6:
+                for px_c, py_c in pts_check:
+                    dev = abs(dx_c * (py_c - p_tan_s[1]) - dy_c * (px_c - p_tan_s[0])) / chord_len
+                    if dev > max_dev:
+                        max_dev = dev
+            if max_dev > render_policy.chord_deviation_tol_mm and len(pts_check) >= 2:
+                msp.add_lwpolyline(
+                    pts_check,
+                    dxfattribs={"layer": "ALIGNMENT", "color": self.COL_RED, "lineweight": 35},
+                )
+            else:
                 msp.add_line(
                     p_tan_s,
                     p_tan_e,
                     dxfattribs={"layer": "ALIGNMENT", "color": self.COL_RED, "lineweight": 35},
                 )
+
+        curr_ch = start_ch
+        for tptc, tpcc, ctpc, ctpt, rad, is_right_turn in valid_curves:
+            # 1. Straight Tangent Section (falls back to KML polyline if alignment bends)
+            t_s = max(curr_ch, start_ch)
+            t_e = min(tptc, end_ch)
+            _draw_tangent_or_curve_fallback(t_s, t_e)
 
             # 2. Entry Transition Spiral 1 (TP-TC to TP-CC: Clothoid Spiral)
             tr1_s = max(start_ch, tptc)
@@ -2996,17 +3023,9 @@ class PlanDrawer:
 
             curr_ch = max(curr_ch, ctpt)
 
-        # Remaining straight section after last curve (Single clean line without segmentation)
+        # Remaining section after last curve (falls back to KML polyline if alignment bends)
         if curr_ch < end_ch:
-            t_s = max(curr_ch, start_ch)
-            t_e = end_ch
-            p_tan_s = _get_pos(t_s)[:2]
-            p_tan_e = _get_pos(t_e)[:2]
-            msp.add_line(
-                p_tan_s,
-                p_tan_e,
-                dxfattribs={"layer": "ALIGNMENT", "color": self.COL_RED, "lineweight": 35},
-            )
+            _draw_tangent_or_curve_fallback(max(curr_ch, start_ch), end_ch)
 
         # Station Ticks across alignment (every 100m and 1km)
         tick_interval = self.tick_interval_m if self.tick_interval_m > 0 else 100.0
@@ -3037,12 +3056,23 @@ class PlanDrawer:
             lbl_y = py + ((tick_len / 2.0) + 1.5) * ny
 
             rot_deg = math.degrees(perp) % 360.0
-            txt_h = 3.0
+            txt_h = render_policy.chainage_label_height_mm
             txt_w = self._calc_text_width(ch_label, text_height=txt_h)
 
             tick_poly = PlanTextCollisionManager.estimate_text_box(
                 lbl_x, lbl_y, text_w=txt_w, text_h=txt_h, rot_deg=rot_deg, align="MIDDLE_LEFT"
             )
+            attach_pt = MTextEntityAlignment.MIDDLE_LEFT
+            if render_policy.flip_out_of_bounds_labels and not collision_mgr._in_viewport(tick_poly):
+                opp_lbl_x = px - ((tick_len / 2.0) + 1.5) * nx
+                opp_lbl_y = py - ((tick_len / 2.0) + 1.5) * ny
+                opp_poly = PlanTextCollisionManager.estimate_text_box(
+                    opp_lbl_x, opp_lbl_y, text_w=txt_w, text_h=txt_h, rot_deg=rot_deg, align="MIDDLE_RIGHT"
+                )
+                if collision_mgr._in_viewport(opp_poly):
+                    lbl_x, lbl_y = opp_lbl_x, opp_lbl_y
+                    tick_poly = opp_poly
+                    attach_pt = MTextEntityAlignment.MIDDLE_RIGHT
             collision_mgr.register_box(tick_poly)
 
             add_masked_mtext(
@@ -3054,7 +3084,7 @@ class PlanDrawer:
                 layer="CHAINAGE_TEXT",
                 color=self.COL_RED,
                 style="ESP_STYLE",
-                attachment_point=MTextEntityAlignment.MIDDLE_LEFT,
+                attachment_point=attach_pt,
                 bg_scale=1.05,
             )
 
@@ -3213,6 +3243,7 @@ class PlanDrawer:
             to_station=to_st,
             theta=theta,
         )
+        return transform_comp
 
     def _extract_kml_boundary_lines(self, kml_path: Path, epsg_code: str = "EPSG:32643") -> list[LineString]:
         """Extract boundary / ROW polylines directly from KML/KMZ survey."""
@@ -5668,6 +5699,20 @@ class PlanDrawer:
         title_h = 7.0 * anno_scale
         header_h = 11.0 * anno_scale
         row_h = (4.5 if len(valid_rows) > 12 else 6.0) * anno_scale
+        if table_ctx and "plan_bounds" in table_ctx:
+            from modules.corridor_mode_config import PlanRenderingPolicy
+
+            br_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+            _, pb_y0, _, pb_y1 = table_ctx["plan_bounds"]
+            max_table_h = max(30.0, br_policy.bridge_table_max_height_ratio * (pb_y1 - pb_y0))
+            if title_h + header_h + len(valid_rows) * row_h > max_table_h and valid_rows:
+                title_h = min(title_h, 5.5 * anno_scale)
+                header_h = min(header_h, 8.5 * anno_scale)
+                avail_rows_h = max(12.0, max_table_h - title_h - header_h)
+                row_h = max(
+                    br_policy.bridge_table_min_row_height_mm * anno_scale,
+                    min(row_h, avail_rows_h / len(valid_rows)),
+                )
         total_h = title_h + header_h + (len(valid_rows) * row_h)
 
         x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
@@ -6173,6 +6218,20 @@ class PlanDrawer:
         title_h = 7.0 * anno_scale
         header_h = 11.0 * anno_scale
         row_h = (4.5 if len(valid_rows) > 12 else 6.0) * anno_scale
+        if table_ctx and "plan_bounds" in table_ctx:
+            from modules.corridor_mode_config import PlanRenderingPolicy
+
+            br_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+            _, pb_y0, _, pb_y1 = table_ctx["plan_bounds"]
+            max_table_h = max(30.0, br_policy.bridge_table_max_height_ratio * (pb_y1 - pb_y0))
+            if title_h + header_h + len(valid_rows) * row_h > max_table_h and valid_rows:
+                title_h = min(title_h, 5.5 * anno_scale)
+                header_h = min(header_h, 8.5 * anno_scale)
+                avail_rows_h = max(12.0, max_table_h - title_h - header_h)
+                row_h = max(
+                    br_policy.bridge_table_min_row_height_mm * anno_scale,
+                    min(row_h, avail_rows_h / len(valid_rows)),
+                )
         total_h = title_h + header_h + (len(valid_rows) * row_h)
 
         x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)

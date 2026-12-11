@@ -678,7 +678,7 @@ class CompositeDrawer:
                 )
 
                 # ── 2. Render Top 2D Plan View with Multi-Layer Geometry via PlanDrawer ──
-                self.plan_drawer.draw_plan_onto_composite_sheet(
+                plan_transform = self.plan_drawer.draw_plan_onto_composite_sheet(
                     msp=msp,
                     reconstructed_line=reconstructed_line,
                     ip_df=ip_c,
@@ -720,6 +720,7 @@ class CompositeDrawer:
                         plan_origin_y=plan_origin_y,
                         plan_bot_y=plan_bot_y,
                         plan_top_y=plan_top_y,
+                        plan_transform=plan_transform,
                     )
 
                 # ── 3. Render Standard 153mm Right Sidebar Panel ──
@@ -1296,6 +1297,7 @@ class CompositeDrawer:
         plan_origin_y: float,
         plan_bot_y: float,
         plan_top_y: float,
+        plan_transform: Optional[Any] = None,
     ) -> None:
         """Render multi-track Brownfield Plan lines and 4th-line / dual-existing profile curves."""
         bf_cfg = self.config.get("brownfield", {})
@@ -1346,22 +1348,33 @@ class CompositeDrawer:
         # 2. Plan View multi-track overlays (Existing UP/DN + Proposed 4th line)
         if brownfield_tracks is None:
             return
-        ref_line = getattr(align_res, "alignment_line", None) or getattr(align_res, "line_utm", None)
-        if ref_line is None or ref_line.length <= 0.0:
-            return
 
-        p0 = ref_line.interpolate(max(0.0, float(start_ch)))
-        p1 = ref_line.interpolate(min(ref_line.length, float(end_ch)))
-        theta = math.atan2(p1.y - p0.y, p1.x - p0.x)
-        cos_t, sin_t = math.cos(-theta), math.sin(-theta)
-        plan_scale = float(self.config.get("drawing", {}).get("plan_scale", self.h_scale))
-        scale_mm = 1000.0 / plan_scale if plan_scale > 0 else 0.2
+        from modules.corridor_mode_config import PlanRenderingPolicy
+        from shapely.geometry import LineString as ShapelyLineString, box as shapely_box
 
-        def _to_paper(gx: float, gy: float) -> tuple[float, float]:
-            dx, dy = gx - p0.x, gy - p0.y
-            rx = dx * cos_t - dy * sin_t
-            ry = dx * sin_t + dy * cos_t
-            return origin_x + rx * scale_mm, plan_origin_y + ry * scale_mm
+        render_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+
+        if plan_transform is not None:
+            _to_paper = plan_transform
+        else:
+            ref_line = getattr(align_res, "alignment_line", None) or getattr(align_res, "line_utm", None)
+            if ref_line is None or ref_line.length <= 0.0:
+                return
+
+            p0 = ref_line.interpolate(max(0.0, float(start_ch)))
+            p1 = ref_line.interpolate(min(ref_line.length, float(end_ch)))
+            theta = math.atan2(p1.y - p0.y, p1.x - p0.x)
+            cos_t, sin_t = math.cos(-theta), math.sin(-theta)
+            plan_scale = float(self.config.get("drawing", {}).get("plan_scale", self.h_scale))
+            scale_mm = 1000.0 / plan_scale if plan_scale > 0 else 0.2
+
+            def _to_paper(gx: float, gy: float) -> tuple[float, float]:
+                dx, dy = gx - p0.x, gy - p0.y
+                rx = dx * cos_t - dy * sin_t
+                ry = dx * sin_t + dy * cos_t
+                return origin_x + rx * scale_mm, plan_origin_y + ry * scale_mm
+
+        clip_box = shapely_box(origin_x + 1.0, plan_bot_y + 1.0, origin_x + draw_len_mm - 1.0, plan_top_y - 1.0)
 
         extra_tracks = list(getattr(brownfield_tracks, "existing_tracks", [])) + list(
             getattr(brownfield_tracks, "proposed_tracks", [])[1:]
@@ -1369,7 +1382,7 @@ class CompositeDrawer:
         for track in extra_tracks:
             t_line = getattr(track.alignment, "alignment_line", None) or getattr(track.alignment, "line_utm", None)
             if t_line is not None and t_line.length > 0.0:
-                step_m = 25.0
+                step_m = max(1.0, render_policy.overlay_sample_step_m)
                 dists = list(np.arange(0.0, t_line.length, step_m)) + [t_line.length]
                 coords = [(t_line.interpolate(float(d)).x, t_line.interpolate(float(d)).y) for d in dists]
             else:
@@ -1377,31 +1390,41 @@ class CompositeDrawer:
             if len(coords) < 2:
                 continue
             paper_pts = [_to_paper(float(pt[0]), float(pt[1])) for pt in coords]
-            clipped = [
-                (px, py)
-                for px, py in paper_pts
-                if (origin_x - 5.0) <= px <= (origin_x + draw_len_mm + 5.0)
-                and (plan_bot_y + 1.0) <= py <= (plan_top_y - 1.0)
-            ]
-            if len(clipped) >= 2:
+            if render_policy.clip_overlays_to_plan_viewport:
+                clipped_geom = ShapelyLineString(paper_pts).intersection(clip_box)
+                if clipped_geom.is_empty:
+                    continue
+                parts = list(clipped_geom.geoms) if hasattr(clipped_geom, "geoms") else [clipped_geom]
+            else:
+                parts = [ShapelyLineString(paper_pts)]
+            label_placed = False
+            for part in parts:
+                part_coords = list(getattr(part, "coords", []))
+                if len(part_coords) < 2:
+                    continue
                 msp.add_lwpolyline(
-                    clipped,
+                    part_coords,
                     dxfattribs={
                         "layer": track.layer,
                         "color": track.color,
                         "lineweight": track.lineweight,
                     },
                 )
-                mid_pt = clipped[len(clipped) // 2]
-                msp.add_text(
-                    track.label,
-                    dxfattribs={
-                        "height": 2.2,
-                        "layer": track.layer,
-                        "style": "ESP_STYLE",
-                        "color": track.color,
-                    },
-                ).set_placement((mid_pt[0], mid_pt[1] + 2.5), align=TextEntityAlignment.BOTTOM_CENTER)
+                if not label_placed:
+                    mid_pt = part_coords[len(part_coords) // 2]
+                    msp.add_text(
+                        track.label,
+                        dxfattribs={
+                            "height": render_policy.overlay_label_height_mm,
+                            "layer": track.layer,
+                            "style": "ESP_STYLE",
+                            "color": track.color,
+                        },
+                    ).set_placement(
+                        (mid_pt[0], mid_pt[1] + render_policy.overlay_label_offset_mm),
+                        align=TextEntityAlignment.BOTTOM_CENTER,
+                    )
+                    label_placed = True
 
 
 if __name__ == "__main__":

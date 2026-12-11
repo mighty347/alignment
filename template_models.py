@@ -26,6 +26,11 @@ class PlanViewportConfig(BaseModel):
     scale: float = Field(5000.0, description="Plan horizontal scale denominator (e.g. 5000 for 1:5000)")
     tick_interval_m: float = Field(100.0, alias="tickIntervalM", description="Stationing/chainage tick interval in ground meters")
     show_north_arrow: bool = Field(True, alias="showNorthArrow", description="Whether to render the North Arrow block")
+    plan_rendering: Optional[Dict[str, Any]] = Field(
+        default=None,
+        alias="planRendering",
+        description="Optional per-template overrides for PlanRenderingPolicy",
+    )
 
     @field_validator("w", "h", "scale", "tick_interval_m")
     @classmethod

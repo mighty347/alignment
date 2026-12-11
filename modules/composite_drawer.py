@@ -1095,8 +1095,12 @@ class CompositeDrawer:
         from modules.alignment_validator import AlignmentValidator
 
         paths_cfg = self.config.get("paths", {})
-        kml_p = Path(paths_cfg.get("kml_path", r"D:\ESP\OP_2_update.kml"))
-        dem_p = Path(paths_cfg.get("dem_path", r"C:\Users\Parshant\Downloads\Kanthi_DTM_0.5M.tif"))
+        kml_p_str = paths_cfg.get("kml_path")
+        if not kml_p_str:
+            raise ValueError("Missing required 'paths.kml_path' in configuration.")
+        kml_p = Path(kml_p_str)
+        dem_p_str = paths_cfg.get("dem_path")
+        dem_p = Path(dem_p_str) if dem_p_str else Path("")
         survey_p_str = paths_cfg.get("survey_csv_path", paths_cfg.get("survey_levels_path"))
         survey_p = Path(survey_p_str) if survey_p_str else None
         lsec_p_str = paths_cfg.get("lsection_excel_path")

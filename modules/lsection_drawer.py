@@ -1108,14 +1108,20 @@ class LSectionDrawer:
         self.logger.info("   INDIAN RAILWAYS L-SECTION (PROFILE) GENERATOR        ")
         self.logger.info("========================================================")
 
-        # 1. Resolve file paths from arguments or config
+        # 1. Resolve file paths from arguments or config (no hardcoded sample fallbacks)
         cfg_paths = self.config.get("paths", {})
-        kml_p = Path(kml_path or cfg_paths.get("kml_path", r"D:\ESP\OP_2_update.kml"))
-        dem_p = Path(dem_path or cfg_paths.get("dem_path", r"C:\Users\Parshant\Downloads\Kanthi_DTM_0.5M.tif"))
-        survey_p = Path(survey_csv_path or cfg_paths.get("survey_csv_path", "data/survey_levels.csv"))
+        kml_p_str = kml_path or cfg_paths.get("kml_path")
+        if not kml_p_str:
+            raise ValueError("Missing required 'paths.kml_path' in configuration.")
+        kml_p = Path(kml_p_str)
+        dem_p_str = dem_path or cfg_paths.get("dem_path")
+        dem_p = Path(dem_p_str) if dem_p_str else Path("")
+        survey_p_str = survey_csv_path or cfg_paths.get("survey_csv_path")
+        survey_p = Path(survey_p_str) if survey_p_str else None
         lsec_p_str = lsection_excel_path or cfg_paths.get("lsection_excel_path")
         lsec_p = Path(lsec_p_str) if lsec_p_str else None
-        bridge_p = Path(bridge_list_path or cfg_paths.get("bridge_list_path", "D:/ESP/Bridge_List_OP2.xlsx"))
+        bridge_p_str = bridge_list_path or cfg_paths.get("bridge_list_path")
+        bridge_p = Path(bridge_p_str) if bridge_p_str else None
 
         if not kml_p.exists():
             raise FileNotFoundError(f"Alignment KML/KMZ file not found at: {kml_p.resolve()}")
@@ -1299,22 +1305,23 @@ class LSectionDrawer:
             topo_analyzer.export_csv(topo_result, str(self.outputs_dir))
 
         bridge_df = None
-        if bridge_p.exists():
+        if bridge_p is not None and bridge_p.exists():
             self.logger.info("Step 6b: Loading bridge list from %s...", bridge_p.name)
             bridge_df = pd.read_excel(bridge_p, sheet_name="Bridge List", header=0)
             bridge_df.columns = [str(c).strip() for c in bridge_df.columns]
             self.logger.info("Loaded %d raw bridge entries from %s", len(bridge_df), bridge_p.name)
 
         # 7. Production Vertical Alignment (PFL & PRL Design)
-        grad_p = Path(self.config.get("paths", {}).get("gradient_excel_path", "D:/ESP-Backup/Graidient_excel.xlsx"))
+        grad_p_str = self.config.get("paths", {}).get("gradient_excel_path")
+        grad_p = Path(grad_p_str) if grad_p_str else None
         self.logger.info("Step 6: Designing vertical profile (PFL & PRL)...")
         valign_result = VerticalAlignment(self.config).design(
             egl_result,
             hgeom_result,
             topo_result,
-            survey_csv_path=survey_p if survey_p.exists() else None,
+            survey_csv_path=survey_p if (survey_p is not None and survey_p.exists()) else None,
             bridge_df=bridge_df,
-            gradient_excel_path=grad_p if grad_p.exists() else None,
+            gradient_excel_path=grad_p if (grad_p is not None and grad_p.exists()) else None,
         )
 
         # 8. Earthwork Calculation (Cut/Fill Heights)

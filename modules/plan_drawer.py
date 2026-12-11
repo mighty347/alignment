@@ -1050,8 +1050,6 @@ class PlanDrawer:
         candidates = [
             paths_cfg.get("topomap_shp_dir"),
             paths_cfg.get("topomap_dir"),
-            _PROJECT_ROOT / "Kanthi_Topomap_SHP",
-            _PROJECT_ROOT.parent / "Kanthi_Topomap_SHP",
         ]
         for c in candidates:
             if c:
@@ -2821,7 +2819,7 @@ class PlanDrawer:
         #     )
         
         if bridge_df is None or (isinstance(bridge_df, pd.DataFrame) and bridge_df.empty):
-            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path", "D:/ESP/Bridge_List_OP2.xlsx")
+            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path")
             if br_path_cfg:
                 br_path = Path(br_path_cfg)
                 if not br_path.is_absolute():
@@ -3092,8 +3090,8 @@ class PlanDrawer:
 
         vip_df = self._resolve_vip_df(vip_df, valign_res)
 
-        # Draw Railway Boundary (Right-Of-Way)
-        if self.config.get("railway_boundary", {}).get("enabled", True):
+        # Draw Railway Boundary (Right-Of-Way) only when explicitly enabled
+        if self.config.get("railway_boundary", {}).get("enabled", False):
             self._draw_railway_boundary(
                 msp=msp,
                 get_pos_fn=_get_pos,
@@ -3715,13 +3713,11 @@ class PlanDrawer:
         drawn_from_kml = False
         kml_boundary_lines: list[LineString] = []
         if use_kml and coord_transform_fn is not None:
-            # Locate KML/KMZ source
+            # Locate KML/KMZ source (explicit inputs only — no hardcoded fallback files)
             kml_candidates = [
                 kml_source,
                 self.config.get("paths", {}).get("kml_path"),
                 self.config.get("paths", {}).get("topomap_kml_path"),
-                _PROJECT_ROOT / "kanti_egra_updated.kmz",
-                _PROJECT_ROOT.parent / "kanti_egra_updated.kmz",
             ]
             kml_p: Optional[Path] = None
             for c in kml_candidates:
@@ -3803,7 +3799,7 @@ class PlanDrawer:
                                     collision_mgr=collision_mgr,
                                 )
 
-        if not drawn_from_kml:
+        if not drawn_from_kml and bool(bound_cfg.get("allow_earthwork_fallback", False)):
             ew = Earthwork(self.config)
             p_df = getattr(valign_res, "profile_dataframe", None) if valign_res is not None else None
             bound_left_pts, bound_right_pts, transitions = ew.generate_stepped_boundary_geometry(

@@ -82,6 +82,11 @@ drawing:
     bridge_table_max_height_ratio: 0.38
     bridge_table_min_row_height_mm: 3.0
 
+railway_boundary:
+  enabled: false
+  use_kml_boundary: true
+  allow_earthwork_fallback: false
+
 s3:
   enabled: true
   region_name: "ap-south-1"

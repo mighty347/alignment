@@ -1068,7 +1068,7 @@ class ESPDrawer:
 
         # Auto-load bridge list if not provided
         if bridge_df is None or (isinstance(bridge_df, pd.DataFrame) and bridge_df.empty):
-            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path", "D:/ESP-Backup/Bridge_List_OP2.xlsx")
+            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path")
             if br_path_cfg:
                 br_path = Path(br_path_cfg)
                 if not br_path.is_absolute():
@@ -2573,8 +2573,11 @@ class ESPDrawer:
         max_n: float,
         to_plan_coords: Any,
     ) -> None:
-        """Read shapefiles from ROB_Topomap_SHP and plot within the bbox."""
-        shp_dir = Path("D:/ESP/ROB_Topomap_SHP")
+        """Read shapefiles from configured topomap_shp_dir and plot within the bbox."""
+        shp_dir_cfg = self.config.get("paths", {}).get("topomap_shp_dir") or self.config.get("paths", {}).get("topomap_dir")
+        if not shp_dir_cfg:
+            return
+        shp_dir = Path(shp_dir_cfg)
         if not shp_dir.exists():
             self.logger.warning("Topomap shapefile directory not found: %s", shp_dir)
             return

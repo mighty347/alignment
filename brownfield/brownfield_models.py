@@ -11,7 +11,7 @@ import time
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class BrownfieldScope(str, Enum):
@@ -53,12 +53,23 @@ class JobStatus(str, Enum):
 class TrackKmlInput(BaseModel):
     """Explicit track KML/KMZ URL entry for multi-track brownfield corridors."""
 
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
     track_type: str = Field(
         ...,
+        validation_alias=AliasChoices("track_type", "trackType"),
         description="Track role: EXISTING | EXISTING_UP | EXISTING_DN | PROPOSED | PROPOSED_2ND | PROPOSED_3RD | PROPOSED_4TH",
     )
-    track_name: Optional[str] = Field(None, description="Display label for the track")
-    kml_url: str = Field(..., description="S3/HTTPS/local path to KML/KMZ file")
+    track_name: Optional[str] = Field(
+        None,
+        validation_alias=AliasChoices("track_name", "trackName"),
+        description="Display label for the track",
+    )
+    kml_url: str = Field(
+        ...,
+        validation_alias=AliasChoices("kml_url", "kmlUrl"),
+        description="S3/HTTPS/local path to KML/KMZ file",
+    )
 
 
 class BrownfieldCompositeGenerateRequest(BaseModel):

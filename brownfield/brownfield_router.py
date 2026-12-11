@@ -92,25 +92,35 @@ def _create_composite_drawer(cfg: dict[str, Any], template: Optional[Any] = None
     return CompositeDrawer(cfg, template=template)
 
 
-def _merge_track_kmls(
-    payload: BrownfieldCompositeGenerateRequest,
-    bundle: GreenfieldDBBundle,
-) -> tuple[list[str], list[str]]:
-    """Collect ordered existing and proposed KML URLs from request and DB metadata."""
-    existing = [u.strip() for u in payload.existing_kml_urls if u and u.strip()]
-    proposed = [u.strip() for u in payload.proposed_kml_urls if u and u.strip()]
+def _append_classified_kml(
+    existing: list[str],
+    proposed: list[str],
+    track_type: str,
+    kml_url: str,
+) -> None:
+    """Append a non-empty KML URL to existing or proposed list without duplicates."""
+    url = kml_url.strip()
+    if not url:
+        return
+    if "EX" in track_type.strip().upper():
+        if url not in existing:
+            existing.append(url)
+    else:
+        if url not in proposed:
+            proposed.append(url)
 
-    for tk in payload.track_kmls:
-        url = (tk.kml_url or "").strip()
-        if not url:
+
+def _collect_bundle_track_kmls(bundle: GreenfieldDBBundle) -> tuple[list[str], list[str]]:
+    """Extract ordered existing and proposed KML URLs from DB version metadata."""
+    existing: list[str] = []
+    proposed: list[str] = []
+
+    for tk in bundle.version_meta.track_kmls:
+        if not isinstance(tk, dict):
             continue
-        ttype = (tk.track_type or "").strip().upper()
-        if "EX" in ttype:
-            if url not in existing:
-                existing.append(url)
-        else:
-            if url not in proposed:
-                proposed.append(url)
+        url = str(tk.get("kmlUrl") or tk.get("kml_url") or "")
+        ttype = str(tk.get("trackType") or tk.get("track_type") or "")
+        _append_classified_kml(existing, proposed, ttype, url)
 
     notes_ex, notes_prop = extract_kmls_from_version_notes(bundle.version_meta.notes)
     for url in notes_ex:
@@ -122,6 +132,28 @@ def _merge_track_kmls(
 
     if not proposed and bundle.version_meta.alignment_kml_url:
         proposed.append(bundle.version_meta.alignment_kml_url.strip())
+
+    return existing, proposed
+
+
+def _merge_track_kmls(
+    payload: BrownfieldCompositeGenerateRequest,
+    bundle: GreenfieldDBBundle,
+) -> tuple[list[str], list[str]]:
+    """Collect ordered existing and proposed KML URLs from request and DB metadata."""
+    existing = [u.strip() for u in payload.existing_kml_urls if u and u.strip()]
+    proposed = [u.strip() for u in payload.proposed_kml_urls if u and u.strip()]
+
+    for tk in payload.track_kmls:
+        _append_classified_kml(existing, proposed, tk.track_type or "", tk.kml_url or "")
+
+    db_ex, db_prop = _collect_bundle_track_kmls(bundle)
+    for url in db_ex:
+        if url not in existing:
+            existing.append(url)
+    for url in db_prop:
+        if url not in proposed:
+            proposed.append(url)
 
     return existing, proposed
 
@@ -418,14 +450,14 @@ async def preview_brownfield_composite(
 
     scope = brownfield_scope or BrownfieldScope.DOUBLING
     req_ex, req_prop = resolve_scope_requirements(BASE_CONFIG, scope.value)
-    notes_ex, notes_prop = extract_kmls_from_version_notes(bundle.version_meta.notes)
-    found_ex = len(notes_ex)
-    found_prop = len(notes_prop) or (1 if bundle.version_meta.alignment_kml_url else 0)
+    found_ex_urls, found_prop_urls = _collect_bundle_track_kmls(bundle)
+    found_ex = len(found_ex_urls)
+    found_prop = len(found_prop_urls)
 
     warnings = list(bundle.warnings)
     ready = True
     try:
-        validate_brownfield_kml_counts(BASE_CONFIG, scope.value, notes_ex, notes_prop or ([bundle.version_meta.alignment_kml_url] if bundle.version_meta.alignment_kml_url else []))
+        validate_brownfield_kml_counts(BASE_CONFIG, scope.value, found_ex_urls, found_prop_urls)
     except ValueError as kml_err:
         ready = False
         warnings.append(str(kml_err))

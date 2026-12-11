@@ -339,17 +339,17 @@ def _execute_brownfield_composite_job(
         existing_paths: list[Path] = []
         for idx, url in enumerate(existing_urls):
             suffix = Path(url.split("?")[0]).suffix or ".kml"
-            existing_paths.append(storage_mgr.stage_input_file(url, temp_dir / f"existing_{idx + 1}{suffix}"))
+            existing_paths.append(storage_mgr.download_file(url, temp_dir / f"existing_{idx + 1}{suffix}"))
 
         proposed_paths: list[Path] = []
         for idx, url in enumerate(proposed_urls):
             suffix = Path(url.split("?")[0]).suffix or ".kml"
-            proposed_paths.append(storage_mgr.stage_input_file(url, temp_dir / f"proposed_{idx + 1}{suffix}"))
+            proposed_paths.append(storage_mgr.download_file(url, temp_dir / f"proposed_{idx + 1}{suffix}"))
 
         topo_local: Optional[Path] = None
         if bundle.version_meta.topo_kml_url:
             topo_suffix = Path(bundle.version_meta.topo_kml_url.split("?")[0]).suffix or ".kml"
-            topo_local = storage_mgr.stage_input_file(
+            topo_local = storage_mgr.download_file(
                 bundle.version_meta.topo_kml_url,
                 temp_dir / f"topomap{topo_suffix}",
             )

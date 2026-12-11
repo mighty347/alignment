@@ -537,7 +537,33 @@ class CompositeDrawer:
                     data_band_h = sum(float(b.get("height_mm", row_height)) for b in resolved_bands)
                     data_origin_y = margin_bot + data_band_h
                     profile_origin_y = data_origin_y
-                    profile_top_y = profile_origin_y + pv.h
+
+                    # Compute sheet-wide min/max elevations across EGL, PFL, and brownfield profiles
+                    all_sheet_elevs: list[float] = [
+                        float(e) for e in egl_c if not np.isnan(e) and e != 0.0
+                    ] + [
+                        float(f) for f in fl_c if not np.isnan(f) and f != 0.0
+                    ]
+                    if sheet_prof_df is not None and not sheet_prof_df.empty:
+                        for col_n in (
+                            "existing_rail_level_m", "existing_formation_level_m",
+                            "proposed_rail_level_m", "erl_dn_m", "prl_4th_m", "pfl_4th_m",
+                        ):
+                            if col_n in sheet_prof_df.columns:
+                                vals = pd.to_numeric(sheet_prof_df[col_n], errors="coerce").dropna()
+                                all_sheet_elevs.extend(float(v) for v in vals if v != 0.0)
+
+                    lowest_elev = float(min(all_sheet_elevs)) if all_sheet_elevs else 0.0
+                    highest_elev = float(max(all_sheet_elevs)) if all_sheet_elevs else lowest_elev
+                    datum_elev = self.template.calculate_datum_elevation(lowest_elev)
+                    profile_max_h_cfg = float(self.config.get("drawing", {}).get("profile_max_height_m", 15.0))
+                    grid_top_elev = max(
+                        datum_elev + profile_max_h_cfg,
+                        math.ceil((highest_elev + 2.0) / 5.0) * 5.0 if all_sheet_elevs else datum_elev + profile_max_h_cfg,
+                    )
+                    y_scale_mm_per_m = 1000.0 / self.v_scale if self.v_scale > 0 else 2.0
+                    required_prof_h = (grid_top_elev - datum_elev) * y_scale_mm_per_m
+                    profile_top_y = max(profile_origin_y + pv.h, profile_origin_y + required_prof_h)
 
                     plan_bot_y = profile_top_y + margin_mid
                     plan_top_y = sheet_height - margin_top
@@ -584,13 +610,15 @@ class CompositeDrawer:
                     dxfattribs={"layer": "BORDER", "color": self.COL_RED, "lineweight": 50},
                 )
 
-                # Datum Calculation
-                valid_egl = [e for e in egl_c if not np.isnan(e) and e != 0.0]
-                start_egl = float(valid_egl[0]) if valid_egl else 0.0
-                if self.template:
-                    datum_elev = self.template.calculate_datum_elevation(start_egl)
-                else:
-                    datum_elev = math.floor((start_egl - 20.0) / 5.0) * 5.0
+                # Datum Calculation (must use minimum elevation on sheet so profile never drops into data bands)
+                if not self.template:
+                    all_sheet_elevs_fb: list[float] = [
+                        float(e) for e in egl_c if not np.isnan(e) and e != 0.0
+                    ] + [
+                        float(f) for f in fl_c if not np.isnan(f) and f != 0.0
+                    ]
+                    lowest_egl_fb = float(min(all_sheet_elevs_fb)) if all_sheet_elevs_fb else 0.0
+                    datum_elev = math.floor((lowest_egl_fb - 10.0) / 5.0) * 5.0
 
                 # ── 1. Render Bottom L-Section Profile & 10 Data Bands via LSectionDrawer ──
                 self.lsection_drawer.draw_profile_and_bands_onto_composite_sheet(

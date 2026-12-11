@@ -568,11 +568,30 @@ class ESPDrawer:
         if len(chainages) == 0:
             return
 
-        # Determine max elevation for grid top (up to profile_max_height_m above datum, default 15m)
+        # Determine max elevation for grid top (expand automatically if sheet elevations exceed default)
         profile_max_h = float(
             self.config.get("drawing", {}).get("profile_max_height_m", 15.0)
         )
+        end_ch_grid = start_ch + (draw_length_mm / 1000.0) * self.h_scale
+        finite_elevs: list[float] = [
+            float(e) for e in egl if not np.isnan(e) and e != 0.0
+        ] + [
+            float(f) for f in fl if not np.isnan(f) and f != 0.0
+        ]
+        if profile_df is not None and not profile_df.empty and "chainage_m" in profile_df.columns:
+            p_mask = (profile_df["chainage_m"] >= start_ch - 1.0) & (profile_df["chainage_m"] <= end_ch_grid + 1.0)
+            p_sub = profile_df.loc[p_mask]
+            for col_n in (
+                "existing_rail_level_m", "existing_formation_level_m",
+                "proposed_rail_level_m", "erl_dn_m", "prl_4th_m", "pfl_4th_m",
+            ):
+                if col_n in p_sub.columns:
+                    vals = pd.to_numeric(p_sub[col_n], errors="coerce").dropna()
+                    finite_elevs.extend(float(v) for v in vals if v != 0.0)
+
         max_grid_elev = datum_elev + profile_max_h
+        if finite_elevs:
+            max_grid_elev = max(max_grid_elev, math.ceil((max(finite_elevs) + 2.0) / 5.0) * 5.0)
         max_y = self._elev_to_y(max_grid_elev, datum_elev, origin_y)
 
         # ── Y-Axis Elevation Labels (Left Edge) ─────────────
@@ -1392,18 +1411,30 @@ class ESPDrawer:
                     fl_val = float(np.interp(ch, chainages[mask], fl[mask]))
                     pfl_y = self._elev_to_y(fl_val, datum_elev, origin_y)
 
-            start_along = 8.0 if stagger_toggle else 2.0
-            text_h = 2.8
-            char_w = text_h * 0.72  # Average character width for AutoCAD font
+            start_along = 6.0 if stagger_toggle else 1.5
+            text_h = 2.2
+            char_w = text_h * 0.70  # Average character width for AutoCAD font
             text_len = len(label_text) * char_w
-            leader_len = start_along + text_len + 2.5
+            leader_len = start_along + text_len + 2.0
 
             angle_rad = math.radians(60)
             cos_60 = math.cos(angle_rad)
             sin_60 = math.sin(angle_rad)
 
-            dx = leader_len * cos_60
-            dy = leader_len * sin_60
+            right_limit = origin_x + draw_length_mm - 2.0
+            if cx + leader_len * cos_60 > right_limit and cx - leader_len * cos_60 >= origin_x + 2.0:
+                # Mirror to 120° (up-left) near right edge so leader does not enter sidebar
+                dx = -leader_len * cos_60
+                dy = leader_len * sin_60
+                text_rot = 120.0
+                text_x = cx - start_along * cos_60 - 0.5 * sin_60
+                text_y = max_y + start_along * sin_60 - 0.5 * cos_60
+            else:
+                dx = leader_len * cos_60
+                dy = leader_len * sin_60
+                text_rot = 60.0
+                text_x = cx + start_along * cos_60 - 0.5 * sin_60
+                text_y = max_y + start_along * sin_60 + 0.5 * cos_60
 
             end_x = cx + dx
             end_y = max_y + dy
@@ -1417,17 +1448,15 @@ class ESPDrawer:
             else:
                 msp.add_line((raw_cx, pfl_y), (raw_cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
 
-            # 2. 60° Slanted leader line starting directly from (cx, max_y)
+            # 2. Slanted leader line starting directly from (cx, max_y)
             msp.add_line((cx, max_y), (end_x, end_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
 
-            text_x = cx + start_along * cos_60 - 0.5 * sin_60
-            text_y = max_y + start_along * sin_60 + 0.5 * cos_60
             text_color = self.COL_WHITE if is_existing else self.COL_RED
             text_layer = "DATA_BLACK" if is_existing else "DATA_RED"
 
             txt_call = msp.add_text(
                 label_text,
-                dxfattribs={"height": 2.8, "rotation": 60, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
+                dxfattribs={"height": text_h, "rotation": text_rot, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
             )
             txt_call.set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
 

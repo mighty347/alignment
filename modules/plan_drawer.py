@@ -147,9 +147,21 @@ class PlanTextCollisionManager:
     leader line offsets across multiple tiers, track-side flipping (LHS/RHS), and clearance checks.
     """
 
-    def __init__(self, buffer_padding: float = 0.25) -> None:
+    def __init__(
+        self,
+        buffer_padding: float = 0.25,
+        viewport_bounds: Optional[tuple[float, float, float, float]] = None,
+    ) -> None:
         self.placed_polygons: list[Polygon] = []
         self.buffer_padding = buffer_padding
+        self.viewport_bounds = viewport_bounds
+
+    def _in_viewport(self, poly: Polygon) -> bool:
+        if self.viewport_bounds is None:
+            return True
+        vx0, vy0, vx1, vy1 = self.viewport_bounds
+        minx, miny, maxx, maxy = poly.bounds
+        return minx >= vx0 and miny >= vy0 and maxx <= vx1 and maxy <= vy1
 
     def register_box(self, poly: Optional[Polygon]) -> None:
         """Register an occupied bounding polygon into the manager."""
@@ -162,8 +174,10 @@ class PlanTextCollisionManager:
                 self.placed_polygons.append(poly)
 
     def is_clear(self, poly: Optional[Polygon]) -> bool:
-        """Return True if candidate polygon does not intersect any placed polygon."""
+        """Return True if candidate polygon is inside viewport_bounds and does not intersect any placed polygon."""
         if poly is None or poly.is_empty:
+            return False
+        if not self._in_viewport(poly):
             return False
         for placed in self.placed_polygons:
             try:
@@ -244,6 +258,9 @@ class PlanTextCollisionManager:
         if allow_flip_side:
             sides_to_try.append(-preferred_side)
 
+        best_in_bounds: Optional[tuple[float, tuple[float, float], tuple[float, float], Polygon, float, float]] = None
+        best_any: Optional[tuple[float, tuple[float, float], tuple[float, float], Polygon, float, float]] = None
+
         for side in sides_to_try:
             perp = heading + (side * math.pi / 2.0)
             perp_dx, perp_dy = math.cos(perp), math.sin(perp)
@@ -268,8 +285,35 @@ class PlanTextCollisionManager:
                     self.register_box(cand_poly)
                     return end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side
 
-        # Fallback to outermost tier on preferred side
-        fallback_offset = candidate_tiers[-1] + 12.0
+                overlap_area = 0.0
+                for placed in self.placed_polygons:
+                    try:
+                        if cand_poly.intersects(placed):
+                            overlap_area += cand_poly.intersection(placed).area
+                    except Exception:
+                        pass
+
+                if self._in_viewport(cand_poly):
+                    if best_in_bounds is None or overlap_area < best_in_bounds[0]:
+                        best_in_bounds = (overlap_area, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+                else:
+                    overshoot = 0.0
+                    if self.viewport_bounds is not None:
+                        vx0, vy0, vx1, vy1 = self.viewport_bounds
+                        minx, miny, maxx, maxy = cand_poly.bounds
+                        overshoot = max(0.0, vx0 - minx) + max(0.0, miny - vy0) + max(0.0, maxx - vx1) + max(0.0, vy1 - maxy)
+                    score = overshoot * 1000.0 + overlap_area
+                    if best_any is None or score < best_any[0]:
+                        best_any = (score, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+
+        chosen = best_in_bounds or best_any
+        if chosen is not None:
+            _, end_cand, t_pt, chosen_poly, r_deg, chosen_side = chosen
+            self.register_box(chosen_poly)
+            return end_cand, t_pt, chosen_poly, r_deg, chosen_side
+
+        # Fallback to first tier on preferred side
+        fallback_offset = candidate_tiers[0]
         perp = heading + (preferred_side * math.pi / 2.0)
         perp_dx, perp_dy = math.cos(perp), math.sin(perp)
         r_deg = math.degrees(perp) % 360.0
@@ -2825,7 +2869,10 @@ class PlanDrawer:
                 epsg_code = f"EPSG:{align_res.epsg_code}"
 
         # Unified Spatial Text Collision Manager for Composite Sheet Plan View
-        collision_mgr = PlanTextCollisionManager(buffer_padding=0.25)
+        collision_mgr = PlanTextCollisionManager(
+            buffer_padding=0.25,
+            viewport_bounds=(origin_x + 2.0, plan_bot_y + 2.0, origin_x + draw_len_mm - 2.0, plan_top_y - 14.0),
+        )
 
         # ── 0. Render Topo Background Layer strictly from Shapefiles ──
         topo_src_to_use = topo_path or self._find_topo_source()
@@ -3091,7 +3138,20 @@ class PlanDrawer:
 
 
 
-        # Curve Summary Table (Bottom of Plan View Panel)
+        track_pts_paper = [transform_comp(pt.x, pt.y) for pt in pts_2d]
+        table_ctx: dict[str, Any] = {
+            "track_pts": track_pts_paper,
+            "occupied_boxes": [],
+            "plan_bounds": (
+                origin_x + 5.0,
+                plan_bot_y + 4.0,
+                origin_x + draw_len_mm - 5.0,
+                plan_top_y - 16.0,
+            ),
+            "collision_mgr": collision_mgr,
+        }
+
+        # Curve Summary Table (placed in clearest Plan View zone)
         sheet_curve_df = self._filter_curves_for_sheet(ip_df, start_ch, end_ch)
         curve_table_w = 0.0
         if not sheet_curve_df.empty:
@@ -3104,9 +3164,10 @@ class PlanDrawer:
                 anno_scale=1.0,
                 start_ch=start_ch,
                 end_ch=end_ch,
+                table_ctx=table_ctx,
             )
 
-        # Gradient Summary Table (Bottom of Plan View Panel)
+        # Gradient Summary Table (placed in clearest Plan View zone)
         grad_table_w = 0.0
         if vip_df is not None and not vip_df.empty:
             grad_table_w = sum([14.0, 22.0, 22.0, 18.0, 22.0, 18.0, 18.0, 20.0])
@@ -3119,9 +3180,10 @@ class PlanDrawer:
                 anno_scale=1.0,
                 start_ch=start_ch,
                 end_ch=end_ch,
+                table_ctx=table_ctx,
             )
 
-        # Bridge & Structure Summary Table (Bottom of Plan View Panel)
+        # Bridge & Structure Summary Table (placed in clearest Plan View zone)
         if bridge_df is not None and not bridge_df.empty:
             x_br = origin_x + 15.0
             if not sheet_curve_df.empty:
@@ -3136,6 +3198,7 @@ class PlanDrawer:
                 anno_scale=1.0,
                 start_ch=start_ch,
                 end_ch=end_ch,
+                table_ctx=table_ctx,
             )
 
         # Plan View Header (Station direction arrows, Underlined PLAN title, and North Arrow)
@@ -5453,6 +5516,76 @@ class PlanDrawer:
             return ip_df.iloc[0:0].copy()
         return ip_df.loc[kept_indices].copy()
 
+    def _find_clear_table_position(
+        self,
+        table_w: float,
+        table_h: float,
+        default_x: float,
+        default_y: float,
+        table_ctx: Optional[dict[str, Any]] = None,
+    ) -> tuple[float, float]:
+        """Choose a Plan View table anchor that avoids the track polyline and previously placed tables."""
+        if not table_ctx:
+            return default_x, default_y
+
+        plan_bounds = table_ctx.get("plan_bounds")
+        if not plan_bounds:
+            return default_x, default_y
+
+        x_min, y_min, x_max, y_max = plan_bounds
+        track_pts: list[tuple[float, float]] = table_ctx.get("track_pts") or []
+        occupied_boxes: list[tuple[float, float, float, float]] = table_ctx.setdefault("occupied_boxes", [])
+        collision_mgr: Optional[PlanTextCollisionManager] = table_ctx.get("collision_mgr")
+
+        max_cx = max(x_min, x_max - table_w)
+        max_cy = max(y_min, y_max - table_h)
+
+        cand_xs: list[float] = [x_min, min(max(default_x, x_min), max_cx), max_cx]
+        step_x = max(40.0, table_w * 0.35)
+        cx_cur = x_min + step_x
+        while cx_cur < max_cx:
+            cand_xs.append(cx_cur)
+            cx_cur += step_x
+
+        cand_ys: list[float] = [y_min, max_cy]
+        if max_cy > y_min + 20.0:
+            cand_ys.append(y_min + (max_cy - y_min) * 0.5)
+
+        best_score: Optional[tuple[int, int, float]] = None
+        best_pos = (min(max(default_x, x_min), max_cx), min(max(default_y, y_min), max_cy))
+
+        pad_tbl = 6.0
+        pad_trk = 14.0
+        for cy in cand_ys:
+            for cx in cand_xs:
+                bx0, by0, bx1, by1 = cx, cy, cx + table_w, cy + table_h
+                tbl_hits = 0
+                for ox0, oy0, ox1, oy1 in occupied_boxes:
+                    if not (bx1 + pad_tbl <= ox0 or bx0 >= ox1 + pad_tbl or by1 + pad_tbl <= oy0 or by0 >= oy1 + pad_tbl):
+                        tbl_hits += 1
+
+                trk_hits = 0
+                for tx, ty in track_pts:
+                    if (bx0 - pad_trk) <= tx <= (bx1 + pad_trk) and (by0 - pad_trk) <= ty <= (by1 + pad_trk):
+                        trk_hits += 1
+
+                dist = math.hypot(cx - default_x, cy - default_y)
+                score = (tbl_hits, trk_hits, dist)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_pos = (cx, cy)
+
+        bx, by = best_pos
+        occupied_boxes.append((bx, by, bx + table_w, by + table_h))
+        if collision_mgr is not None:
+            collision_mgr.register_box(Polygon([
+                (bx - 2.0, by - 2.0),
+                (bx + table_w + 2.0, by - 2.0),
+                (bx + table_w + 2.0, by + table_h + 2.0),
+                (bx - 2.0, by + table_h + 2.0),
+            ]))
+        return bx, by
+
     def _draw_curve_table(
         self,
         msp: Any,
@@ -5462,6 +5595,7 @@ class PlanDrawer:
         anno_scale: float,
         start_ch: Optional[float] = None,
         end_ch: Optional[float] = None,
+        table_ctx: Optional[dict[str, Any]] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Curve Details Table on the sheet.
 
@@ -5533,8 +5667,10 @@ class PlanDrawer:
 
         title_h = 7.0 * anno_scale
         header_h = 11.0 * anno_scale
-        row_h = 6.0 * anno_scale
+        row_h = (4.5 if len(valid_rows) > 12 else 6.0) * anno_scale
         total_h = title_h + header_h + (len(valid_rows) * row_h)
+
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
 
         # 1. Outer Box Border
         msp.add_lwpolyline(
@@ -5691,6 +5827,7 @@ class PlanDrawer:
         anno_scale: float,
         start_ch: float = 0.0,
         end_ch: float = 1e9,
+        table_ctx: Optional[dict[str, Any]] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Gradient Details Table on the sheet.
 
@@ -5790,6 +5927,8 @@ class PlanDrawer:
         header_h = 11.0 * anno_scale
         row_h = 6.0 * anno_scale
         total_h = title_h + header_h + (len(valid_spans) * row_h)
+
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
 
         # 1. Outer Box Border
         msp.add_lwpolyline(
@@ -5920,6 +6059,7 @@ class PlanDrawer:
         anno_scale: float,
         start_ch: float = 0.0,
         end_ch: float = 1e9,
+        table_ctx: Optional[dict[str, Any]] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Bridge & Structure Details Table on the sheet.
 
@@ -6032,8 +6172,10 @@ class PlanDrawer:
 
         title_h = 7.0 * anno_scale
         header_h = 11.0 * anno_scale
-        row_h = 6.0 * anno_scale
+        row_h = (4.5 if len(valid_rows) > 12 else 6.0) * anno_scale
         total_h = title_h + header_h + (len(valid_rows) * row_h)
+
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
 
         # 1. Outer Box Border
         msp.add_lwpolyline(

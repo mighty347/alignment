@@ -388,11 +388,12 @@ class CompositeDrawer:
         self,
         total_length_m: float,
         ip_df: Optional[pd.DataFrame] = None,
+        start_chainage_m: float = 0.0,
     ) -> list[tuple[float, float]]:
         """Compute sheet chainage ranges ensuring NO curve is split across two sheets."""
         max_len = self.max_sheet_length_m
-        if max_len <= 0.0 or total_length_m <= max_len:
-            return [(0.0, total_length_m)]
+        if max_len <= 0.0 or (total_length_m - start_chainage_m) <= max_len:
+            return [(start_chainage_m, total_length_m)]
 
         chainage_step = float(self.config.get("alignment", {}).get("chainage_interval_m", 40.0))
 
@@ -404,13 +405,13 @@ class CompositeDrawer:
                 if tptc <= 0.0 and "chainage_m" in r and "tangent_length_m" in r:
                     ch = float(r["chainage_m"])
                     tl = float(r["tangent_length_m"])
-                    tptc = max(0.0, ch - tl)
+                    tptc = max(start_chainage_m, ch - tl)
                     ctpt = ch + tl
-                if ctpt > tptc and ctpt > 0:
+                if ctpt > tptc and ctpt > start_chainage_m:
                     curve_intervals.append((tptc, ctpt, int(r.get("ip_index", idx + 1))))
 
-        splits: list[float] = [0.0]
-        curr_start = 0.0
+        splits: list[float] = [start_chainage_m]
+        curr_start = start_chainage_m
         while curr_start < total_length_m - 200.0:
             cand_end = curr_start + max_len
             if cand_end >= total_length_m - 200.0:
@@ -476,7 +477,12 @@ class CompositeDrawer:
                 raise CompositeDrawerError("Cannot generate Composite Plan: Profile DataFrame is missing or empty.")
 
             ch_all = profile_df["chainage_m"].values
-            total_length_m = float(ch_all[-1]) if len(ch_all) > 0 else 0.0
+            base_start_ch = (
+                float(ch_all[0])
+                if len(ch_all) > 0
+                else float(self.config.get("alignment", {}).get("start_chainage", 0.0))
+            )
+            total_length_m = float(ch_all[-1]) if len(ch_all) > 0 else base_start_ch
 
             dxf_paths: list[Path] = []
             sheets_meta: list[dict[str, Any]] = []
@@ -698,6 +704,8 @@ class CompositeDrawer:
                     valign_res=valign_res,
                     topo_res=topo_res,
                     epsg_code=align_epsg,
+                    align_res=align_res,
+                    align_start_ch=base_start_ch,
                 )
 
                 # ── 2b. Render Brownfield Multi-Track Plan & Profile Overlays ──
@@ -786,11 +794,12 @@ class CompositeDrawer:
 
             if should_gen_complete:
                 self.logger.info(
-                    "Generating complete continuous Composite Plan & Profile (0.0 m to %.1f m)...",
-                    total_length_m
+                    "Generating complete continuous Composite Plan & Profile (%.1f m to %.1f m)...",
+                    base_start_ch,
+                    total_length_m,
                 )
                 complete_meta = _render_composite_chunk(
-                    start_ch=0.0,
+                    start_ch=base_start_ch,
                     end_ch=total_length_m,
                     sheet_index=1,
                     total_sheets=1,
@@ -805,7 +814,9 @@ class CompositeDrawer:
             should_gen_sheets = self.generate_sheet_drawings and (self.max_sheet_length_m > 0.0)
             if should_gen_sheets:
                 ip_df = getattr(hgeom_res, "ip_dataframe", None) if hgeom_res is not None else None
-                sheet_ranges = self._compute_smart_sheet_splits(total_length_m, ip_df=ip_df)
+                sheet_ranges = self._compute_smart_sheet_splits(
+                    total_length_m, ip_df=ip_df, start_chainage_m=base_start_ch
+                )
                 num_sheets = len(sheet_ranges)
                 for i, (start_ch, end_ch) in enumerate(sheet_ranges):
                     sheet_name = f"{output_prefix}_sheet{i+1}_km{start_ch/1000.0:.1f}-{end_ch/1000.0:.1f}"

@@ -2791,7 +2791,8 @@ class PlanDrawer:
         topo_path: Optional[str | Path] = None,
         epsg_code: Optional[str] = None,
         align_res: Optional[Any] = None,
-    ) -> None:
+        align_start_ch: Optional[float] = None,
+    ) -> Optional[Any]:
         """Render the 2D Plan View (track centerline, 100m ticks, curve callouts, table, north arrow, topo layer)
         onto the top section of a shared composite DXF sheet.
         """
@@ -2841,10 +2842,21 @@ class PlanDrawer:
         if reconstructed_line is None or reconstructed_line.is_empty:
             return
 
+        if align_start_ch is None:
+            align_start_ch = float(
+                getattr(align_res, "start_chainage_m", 0.0)
+                or self.config.get("alignment", {}).get("start_chainage", 0.0)
+                or 0.0
+            )
+        line_len_m = float(reconstructed_line.length)
+
         plan_area_h = plan_top_y - plan_bot_y
         num_pts = max(100, int(draw_length_m / 10.0))
         sample_chs = np.linspace(start_ch, end_ch, num_pts)
-        pts_2d = [reconstructed_line.interpolate(s) for s in sample_chs]
+        pts_2d = [
+            reconstructed_line.interpolate(min(line_len_m, max(0.0, float(s) - align_start_ch)))
+            for s in sample_chs
+        ]
         p_start, p_end = pts_2d[0], pts_2d[-1]
         dx_b, dy_b = p_end.x - p_start.x, p_end.y - p_start.y
         b_len = math.hypot(dx_b, dy_b)
@@ -2898,7 +2910,7 @@ class PlanDrawer:
             )
 
         def _get_pos(ch: float) -> tuple[float, float, float]:
-            s = min(float(reconstructed_line.length), max(0.0, ch))
+            s = min(line_len_m, max(0.0, float(ch) - align_start_ch))
             pt = reconstructed_line.interpolate(s)
             u = (pt.x - p_start.x) * cos_t + (pt.y - p_start.y) * sin_t
             v = -(pt.x - p_start.x) * sin_t + (pt.y - p_start.y) * cos_t
@@ -3241,6 +3253,7 @@ class PlanDrawer:
             to_station=to_st,
             theta=theta,
         )
+        return transform_comp
         return transform_comp
 
     def _extract_kml_boundary_lines(self, kml_path: Path, epsg_code: str = "EPSG:32643") -> list[LineString]:

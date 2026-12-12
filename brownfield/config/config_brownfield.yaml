@@ -65,6 +65,11 @@ drawing:
   generate_complete_profile: false
   generate_sheet_drawings: true
   export_pdf: false
+  sheet_height_mm: 915.0
+  margin_mid_mm: 55.0
+  sidebar_width_mm: 153.0
+  auto_scale_to_ground_meters: true
+  modelspace_scale_factor: 5.0
   profile_header_width_mm: 65.0
   profile_band_height_mm: 18.0
   profile_elevation_grid_interval_m: 5.0

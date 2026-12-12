@@ -208,6 +208,7 @@ def _build_brownfield_session_config(
     paths_cfg["lsection_excel_path"] = staged_paths["lsection_excel_path"]
     paths_cfg["curve_excel_path"] = staged_paths["curve_excel_path"]
     paths_cfg["gradient_excel_path"] = staged_paths["gradient_excel_path"]
+    paths_cfg["existing_gradient_excel_path"] = staged_paths.get("existing_gradient_excel_path")
     paths_cfg["station_excel_path"] = staged_paths["station_excel_path"]
     paths_cfg["bridge_list_path"] = staged_paths["bridge_excel_path"]
     paths_cfg["row_excel_path"] = staged_paths.get("row_excel_path")

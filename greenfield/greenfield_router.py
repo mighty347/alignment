@@ -208,6 +208,7 @@ def _stage_bundle_dataframes(
         "lsection_excel_path": None,
         "curve_excel_path": None,
         "gradient_excel_path": None,
+        "existing_gradient_excel_path": None,
         "station_excel_path": None,
         "bridge_excel_path": None,
         "row_excel_path": None,
@@ -263,25 +264,43 @@ def _stage_bundle_dataframes(
         staged["curve_excel_path"] = str(curve_xlsx)
 
     if not bundle.gradients_df.empty:
-        grad_rows = []
-        for _, row in bundle.gradients_df.iterrows():
-            ratio = float(row["slope_ratio"])
-            direction = str(row["direction"]).upper()
-            dir_label = "Rise" if direction.startswith("R") else ("Fall" if direction.startswith("F") else "Level")
-            grade_str = "Horizontal" if ratio <= 0.0 or dir_label == "Level" else f"1:{ratio:.0f}"
-            grad_rows.append({
-                "S.No.": int(row["seg_no"]),
-                "Start Station": _format_km_plus_m(float(row["start_chainage_m"])),
-                "End Station": _format_km_plus_m(float(row["end_chainage_m"])),
-                "Start Elevation": f"{float(row['start_rl_m']):.3f}m",
-                "End Elevation": f"{float(row['end_rl_m']):.3f}m",
-                "Grade ": grade_str,
-                "Gradient": grade_str,
-                "Direction": dir_label,
-            })
-        grad_xlsx = staging_dir / "db_gradients.xlsx"
-        pd.DataFrame(grad_rows).to_excel(grad_xlsx, index=False)
-        staged["gradient_excel_path"] = str(grad_xlsx)
+        def _to_grad_excel_rows(df_sub: pd.DataFrame) -> list[dict[str, Any]]:
+            rows_out = []
+            for _, row in df_sub.iterrows():
+                ratio = float(row["slope_ratio"])
+                direction = str(row["direction"]).upper()
+                dir_label = "Rise" if direction.startswith("R") else ("Fall" if direction.startswith("F") else "Level")
+                grade_str = "Horizontal" if ratio <= 0.0 or dir_label == "Level" else f"1:{ratio:.0f}"
+                rows_out.append({
+                    "S.No.": int(row["seg_no"]),
+                    "Start Station": _format_km_plus_m(float(row["start_chainage_m"])),
+                    "End Station": _format_km_plus_m(float(row["end_chainage_m"])),
+                    "Start Elevation": f"{float(row['start_rl_m']):.3f}m",
+                    "End Elevation": f"{float(row['end_rl_m']):.3f}m",
+                    "Grade ": grade_str,
+                    "Gradient": grade_str,
+                    "Direction": dir_label,
+                })
+            return rows_out
+
+        if "track_type" in bundle.gradients_df.columns:
+            tt_upper = bundle.gradients_df["track_type"].fillna("").astype(str).str.upper()
+            is_exg_mask = tt_upper.str.contains("EX", na=False)
+            exg_grads_df = bundle.gradients_df[is_exg_mask]
+            prop_grads_df = bundle.gradients_df[~is_exg_mask]
+        else:
+            exg_grads_df = bundle.gradients_df.iloc[0:0]
+            prop_grads_df = bundle.gradients_df
+
+        if not prop_grads_df.empty:
+            grad_xlsx = staging_dir / "db_gradients.xlsx"
+            pd.DataFrame(_to_grad_excel_rows(prop_grads_df)).to_excel(grad_xlsx, index=False)
+            staged["gradient_excel_path"] = str(grad_xlsx)
+
+        if not exg_grads_df.empty:
+            exg_grad_xlsx = staging_dir / "db_existing_gradients.xlsx"
+            pd.DataFrame(_to_grad_excel_rows(exg_grads_df)).to_excel(exg_grad_xlsx, index=False)
+            staged["existing_gradient_excel_path"] = str(exg_grad_xlsx)
 
     if not bundle.stations_df.empty:
         stn_xlsx = staging_dir / "db_stations.xlsx"
@@ -333,6 +352,7 @@ def _build_greenfield_session_config(
     paths_cfg["lsection_excel_path"] = staged_paths["lsection_excel_path"]
     paths_cfg["curve_excel_path"] = staged_paths["curve_excel_path"]
     paths_cfg["gradient_excel_path"] = staged_paths["gradient_excel_path"]
+    paths_cfg["existing_gradient_excel_path"] = staged_paths.get("existing_gradient_excel_path")
     paths_cfg["station_excel_path"] = staged_paths["station_excel_path"]
     paths_cfg["bridge_list_path"] = staged_paths["bridge_excel_path"]
     paths_cfg["row_excel_path"] = staged_paths.get("row_excel_path")

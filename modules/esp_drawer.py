@@ -137,6 +137,12 @@ class ESPDrawer:
         # Drawing scales: prefer template.profile_viewport when provided, else config
         drawing_cfg = config.get("drawing", {})
         self.geometry_styles = GeometryBandStyles.model_validate(drawing_cfg)
+        design = getattr(getattr(self.template, "sidebar", None), "lsectionDesignOptions", None)
+        self.band_design = design if isinstance(design, dict) else {}
+        self.saved_geometry_styles = GeometryBandStyles.model_validate({
+            "curveStyle": self.band_design.get("bandCurveStyle"),
+            "gradientStyle": self.band_design.get("bandGradientStyle"),
+        })
         if self.template is not None and getattr(self.template, "profile_viewport", None) is not None:
             self.h_scale: float = float(self.template.profile_viewport.h_scale)
             self.v_scale: float = float(self.template.profile_viewport.v_scale)
@@ -1784,277 +1790,157 @@ class ESPDrawer:
         start_ch: float = 0.0,
         style: GradientBandStyle = GradientBandStyle.RDSO_SLOPE,
         row_height: Optional[float] = None,
+        color: Optional[int] = None,
+        track_type: str = "PROPOSED",
     ) -> None:
-        """Draw the vertical geometry band using the selected gradient style."""
-        rh = row_height if row_height is not None else self.row_height
-        """Draw standard Indian Railways vertical geometry band (sloped rise/fall lines, PVI diamond tags, length & grade text)."""
-        rh = float(row_height) if (row_height is not None and row_height > 0) else self.row_height
+        """Draw the canvas gradient symbols at paper scale."""
+        rh = float(row_height) if row_height is not None and row_height > 0 else self.row_height
         draw_col = self.COL_RED if color is None else color
         layer_name = "DATA_BLACK" if draw_col == self.COL_BLACK else "VGEOM"
-        cy = row_top_y - rh / 2.0
-        bot_y = row_top_y - rh
-        max_right_x = origin_x + draw_length_mm
-        end_ch = start_ch + (draw_length_mm / 1000.0) * self.h_scale
+        bottom = row_top_y - rh
+        center_y = (row_top_y + bottom) / 2.0
+        right = origin_x + draw_length_mm
+        end_ch = start_ch + draw_length_mm * self.h_scale / 1000.0
+        line_attrs = {"layer": layer_name, "color": draw_col, "lineweight": 18}
 
-        if vip_df is None or vip_df.empty:
-            # Fallback: draw flat LEVEL baseline across sheet
-            msp.add_line((origin_x, cy), (max_right_x, cy), dxfattribs={"layer": layer_name, "color": draw_col, "lineweight": 18})
-            txt = msp.add_text("LEVEL", dxfattribs={"height": 2.0, "layer": layer_name, "style": "ESP_STYLE", "color": draw_col})
-            txt.set_placement(((origin_x + max_right_x) / 2.0, cy + 0.8), align=TextEntityAlignment.BOTTOM_CENTER)
+        def text(message: str, x: float, y: float, width: float, size: float = 1.5, rotation: float = 0.0,
+                 align: TextEntityAlignment = TextEntityAlignment.MIDDLE_CENTER) -> None:
+            height = min(size, width / (len(message) * 0.68))
+            if height >= 0.6:
+                attrs = {**line_attrs, "style": "ESP_STYLE", "height": height, "rotation": rotation}
+                msp.add_text(message, dxfattribs=attrs).set_placement((x, y), align=align)
+
+        # DB-driven sheets use exactly the gradient intervals that the canvas receives.
+        raw = self.config.get("gradient_band_segments")
+        if raw is not None:
+            segments = []
+            for row in raw:
+                existing = "EX" in str(row.get("track_type", "")).upper()
+                if track_type != "ALL" and existing != (track_type == "EXISTING"):
+                    continue
+                start, end = float(row["start_chainage_m"]), float(row["end_chainage_m"])
+                length = float(row["length_m"])
+                segments.append((start, end, length if length > 0 else end - start,
+                                 float(row["start_rl_m"]), float(row["end_rl_m"])))
+        elif vip_df is not None and len(vip_df) >= 2:
+            vips = list(vip_df.sort_values("chainage_m")[["chainage_m", "elevation_m"]].itertuples(index=False, name=None))
+            segments = [(start, end, end - start, rl0, rl1) for (start, rl0), (end, rl1) in zip(vips, vips[1:])]
+        else:
+            msp.add_line((origin_x, center_y), (right, center_y), dxfattribs=line_attrs)
+            text("LEVEL", (origin_x + right) / 2.0, center_y + 0.8, draw_length_mm)
             return
 
-        vips = vip_df.sort_values("chainage_m").to_dict("records")
-        n_vips = len(vips)
+        segments = [span for span in segments if span[1] > span[0] and span[2] > 0]
+        if not segments:
+            return
 
-        # 1. Build raw gradient spans between PVI stations
-        raw_spans: list[tuple[float, float, float]] = []
-
-        # Lead span before first PVI
-        if vips[0]["chainage_m"] > start_ch:
-            c0 = float(vips[0]["chainage_m"])
-            g0 = float(vips[0].get("gradient_pct", 0.0))
-            raw_spans.append((start_ch, c0, g0))
-
-        # Spans between consecutive VIPs
-        for i in range(n_vips - 1):
-            c_start = float(vips[i]["chainage_m"])
-            c_end = float(vips[i + 1]["chainage_m"])
-            e_start = float(vips[i]["elevation_m"])
-            e_end = float(vips[i + 1]["elevation_m"])
-
-            length_m = c_end - c_start
-            if length_m > 0.001:
-                g_pct = ((e_end - e_start) / length_m) * 100.0
-            else:
-                g_pct = 0.0
-            raw_spans.append((c_start, c_end, g_pct))
-
-        # Tail span after last PVI
-        if vips[-1]["chainage_m"] < end_ch:
-            cL = float(vips[-1]["chainage_m"])
-            gL = float(vips[-1].get("gradient_pct", 0.0))
-            raw_spans.append((cL, end_ch, gL))
-
-        # Helper function to test if two gradients are collinear (same slope rate)
-        def _is_same_gradient(g1: float, g2: float) -> bool:
-            if abs(g1 - g2) < 0.005:  # slope difference < 0.005%
-                return True
-            if abs(g1) > 1e-4 and abs(g2) > 1e-4 and (g1 * g2 > 0):
-                inv1 = int(round(100.0 / abs(g1)))
-                inv2 = int(round(100.0 / abs(g2)))
-                return inv1 == inv2
-            return False
-
-        # 2. Merge consecutive collinear spans with matching gradient
-        spans: list[tuple[float, float, float]] = []
-        for s_start, s_end, g_pct in raw_spans:
-            if not spans:
-                spans.append((s_start, s_end, g_pct))
-            else:
-                prev_start, prev_end, prev_g = spans[-1]
-                if _is_same_gradient(prev_g, g_pct):
-                    # Combine into single continuous span
-                    spans[-1] = (prev_start, s_end, prev_g)
-                else:
-                    spans.append((s_start, s_end, g_pct))
-
-        # 3. Identify true grade inflection VIP stations (omit collinear intermediate VIPs)
-        inflection_chainages = set()
-        for ms_start, ms_end, _ in spans:
-            inflection_chainages.add(ms_start)
-            inflection_chainages.add(ms_end)
-
-        # 4. Draw PVI markers at true inflection stations for the RDSO styles.
-        tagged_stations: set[float] = set()
-        tag_half_width = min(1.8, rh * 0.2)
-        line_attrs = {"layer": "VGEOM", "color": self.COL_RED, "lineweight": 18}
-        markers = vips if style in (GradientBandStyle.RDSO_SLOPE, GradientBandStyle.RDSO_PDF) else []
-        for row in markers:
-            c = float(row["chainage_m"])
-            if any(abs(c - ic) < 0.1 for ic in inflection_chainages):
-                elev = float(row["elevation_m"])
-                x = self._ch_to_x(c, origin_x, start_ch=start_ch)
-
-                if style == GradientBandStyle.RDSO_PDF:
-                    if origin_x + tag_half_width <= x <= max_right_x - tag_half_width:
-                        bevel = min(2.5, rh * 0.25)
-                        msp.add_lwpolyline([
-                            (x, row_top_y), (x + tag_half_width, row_top_y - bevel),
-                            (x + tag_half_width, bot_y + bevel), (x, bot_y),
-                            (x - tag_half_width, bot_y + bevel), (x - tag_half_width, row_top_y - bevel),
-                        ], close=True, dxfattribs=line_attrs)
-                        msp.add_text(
-                            f"{elev:.3f}",
-                            dxfattribs={"layer": "VGEOM", "color": self.COL_RED, "style": "ESP_STYLE",
-                                        "height": min(1.9, rh * 0.2), "rotation": 90},
-                        ).set_placement((x, cy), align=TextEntityAlignment.MIDDLE_CENTER)
-                        tagged_stations.add(c)
-                    continue
-
-                if origin_x - 2.0 <= x <= max_right_x + 2.0:
-                    dx = 3.6  # half width (total width = 7.2mm)
-                    r = min(1.6, rh / 2.0)  # corner fillet radius
-                    y_top = row_top_y
-                    y_bot = bot_y
-                    x_l = x - dx
-                    x_r = x + dx
-
-                    # Smooth rounded capsule polygon (4 filleted corners)
-                    pts = [
-                        (x_l + r, y_bot),
-                        (x_r - r, y_bot),
-                        (x_r - r * (1.0 - math.cos(math.radians(45.0))), y_bot + r * (1.0 - math.sin(math.radians(45.0)))),
-                        (x_r, y_bot + r),
-                        (x_r, y_top - r),
-                        (x_r - r * (1.0 - math.cos(math.radians(45.0))), y_top - r * (1.0 - math.sin(math.radians(45.0)))),
-                        (x_r - r, y_top),
-                        (x_l + r, y_top),
-                        (x_l + r * (1.0 - math.cos(math.radians(45.0))), y_top - r * (1.0 - math.sin(math.radians(45.0)))),
-                        (x_l, y_top - r),
-                        (x_l, y_bot + r),
-                        (x_l + r * (1.0 - math.cos(math.radians(45.0))), y_bot + r * (1.0 - math.sin(math.radians(45.0)))),
-                        (x_l + r, y_bot),
-                    ]
-                    msp.add_lwpolyline(
-                        pts,
-                        dxfattribs={"layer": layer_name, "color": draw_col, "lineweight": 22}
-                    )
-
-                    # Central vertical divider line
-                    msp.add_line(
-                        (x, y_bot),
-                        (x, y_top),
-                        dxfattribs={"layer": layer_name, "color": draw_col, "lineweight": 18}
-                    )
-
-                    # Left column: CH:<chainage> (rotated 90°)
-                    txt_ch = f"CH:{c:.2f}"
-                    msp.add_text(
-                        txt_ch,
-                        dxfattribs={
-                            "height": 1.6,
-                            "rotation": 90,
-                            "layer": layer_name,
-                            "style": "ESP_STYLE",
-                            "color": draw_col,
-                        }
-                    ).set_placement((x - dx / 2.0, (y_bot + y_top) / 2.0), align=TextEntityAlignment.MIDDLE_CENTER)
-
-                    # Right column: FL:<elevation> (rotated 90°)
-                    txt_fl = f"FL:{elev:.3f}"
-                    msp.add_text(
-                        txt_fl,
-                        dxfattribs={
-                            "height": 1.6,
-                            "rotation": 90,
-                            "layer": layer_name,
-                            "style": "ESP_STYLE",
-                            "color": draw_col,
-                        }
-                    ).set_placement((x + dx / 2.0, (y_bot + y_top) / 2.0), align=TextEntityAlignment.MIDDLE_CENTER)
-
-        # 5. Draw each gradient span and label it with its original length and grade.
-        previous_step = None
-        for c_start, c_end, g_pct in spans:
-            if c_end <= start_ch or c_start >= end_ch:
+        is_sheet = style == GradientBandStyle.RDSO_PDF
+        is_diamond = style == GradientBandStyle.RDSO_SLOPE
+        has_dividers = not (is_sheet or is_diamond)
+        padding = min(1.5, rh * 0.16)
+        boundaries: set[float] = set()
+        for start, end, length, rl0, rl1 in segments:
+            if end <= start_ch or start >= end_ch:
+                continue
+            full_start = self._ch_to_x(start, origin_x, start_ch=start_ch)
+            full_end = self._ch_to_x(end, origin_x, start_ch=start_ch)
+            x0, x1 = max(origin_x, full_start), min(right, full_end)
+            width = x1 - x0
+            if width <= 0.0:
                 continue
 
-            x_s = max(origin_x, self._ch_to_x(c_start, origin_x, start_ch=start_ch))
-            x_e = min(max_right_x, self._ch_to_x(c_end, origin_x, start_ch=start_ch))
+            if has_dividers:
+                for ch, x in ((start, full_start), (end, full_end)):
+                    if origin_x <= x <= right and ch not in boundaries:
+                        msp.add_line((x, bottom), (x, row_top_y),
+                                     dxfattribs={**line_attrs, "color": self.COL_GREY, "lineweight": 13})
+                        boundaries.add(ch)
+                if full_start >= origin_x and width >= 5.0:
+                    text(f"CH {start:.0f} FL {rl0:.3f}", max(origin_x + 6.5, full_start + 3.0),
+                         bottom + 1.0, rh - 2.0, size=1.35, rotation=90, align=TextEntityAlignment.LEFT)
 
-            if x_e <= x_s + 1.0:
-                continue
+            elevation_change = rl1 - rl0
+            grade = "LEVEL"
+            if abs(elevation_change) >= 1e-6:
+                direction = "RISE" if elevation_change > 0 else "FALL"
+                grade = f"{direction} 1 IN {math.floor(length / abs(elevation_change) + 0.5)}"
 
-            span_len_m = c_end - c_start
-            is_level = abs(g_pct) < 0.001
+            inset = 0.0 if is_sheet else padding
+            low_y, high_y = bottom + inset, row_top_y - inset
+            y0, y1 = (low_y, high_y) if elevation_change >= 0.0 else (high_y, low_y)
+            if grade == "LEVEL" or style == GradientBandStyle.FLAT_LABEL:
+                y0 = y1 = center_y
+            elif is_sheet:
+                slope = (y1 - y0) / (full_end - full_start)
+                y0, y1 = y0 + (x0 - full_start) * slope, y0 + (x1 - full_start) * slope
 
-            # Determine gradient line endpoints & rotation angle
-            if is_level:
-                p1 = (x_s, cy)
-                p2 = (x_e, cy)
-                rot_deg = 0.0
-                grad_str = "LEVEL"
-            elif g_pct > 0:
-                # RISE: bottom-left corner (x_s, bot_y) to top-right corner (x_e, row_top_y)
-                p1 = (x_s, bot_y)
-                p2 = (x_e, row_top_y)
-                rot_deg = math.degrees(math.atan2(rh, x_e - x_s))
-                inv_g = int(round(100.0 / g_pct))
-                grad_str = f"RISE 1 IN {inv_g}"
+            mid_x = (x0 + x1) / 2.0
+            if style == GradientBandStyle.STEPPED and grade != "LEVEL":
+                for a, b in (((x0, y0), (mid_x, y0)), ((mid_x, y0), (mid_x, y1)), ((mid_x, y1), (x1, y1))):
+                    msp.add_line(a, b, dxfattribs=line_attrs)
             else:
-                # FALL: top-left corner (x_s, row_top_y) to bottom-right corner (x_e, bot_y)
-                p1 = (x_s, row_top_y)
-                p2 = (x_e, bot_y)
-                rot_deg = -math.degrees(math.atan2(rh, x_e - x_s))
-                inv_g = int(round(100.0 / abs(g_pct)))
-                grad_str = f"FALL 1 IN {inv_g}"
+                msp.add_line((x0, y0), (x1, y1), dxfattribs=line_attrs)
+                if is_diamond and grade == "LEVEL" and width >= 16.0:
+                    arrow = min(1.4, width * 0.12)
+                    for x, offset in ((x0 + arrow * 0.3, arrow), (x1 - arrow * 0.3, -arrow)):
+                        tip = arrow * 0.65
+                        msp.add_lwpolyline([(x + offset * 1.1, center_y + tip), (x, center_y),
+                                           (x + offset * 1.1, center_y - tip)], dxfattribs=line_attrs)
 
-            if style == GradientBandStyle.STEPPED:
-                step_y = cy if is_level else cy + math.copysign(rh / 4.0, g_pct)
-                p1, p2 = (x_s, step_y), (x_e, step_y)
-                rot_deg = 0.0
-                if previous_step and math.isclose(previous_step[0], x_s, abs_tol=1e-7) and previous_step[1] != step_y:
-                    msp.add_line(previous_step, p1, dxfattribs=line_attrs)
-                previous_step = p2
-            elif style in (GradientBandStyle.RDSO_PDF, GradientBandStyle.FLAT_LABEL):
-                if style == GradientBandStyle.RDSO_PDF:
-                    if c_start in tagged_stations:
-                        x_s += tag_half_width
-                    if c_end in tagged_stations:
-                        x_e -= tag_half_width
-                    if x_e <= x_s:
-                        continue
-                    arrow = min(2.8, (x_e - x_s) / 4.0)
-                    tip = min(0.65, rh * 0.1)
-                    for x, offset in ((x_s, arrow), (x_e, -arrow)):
-                        msp.add_lwpolyline([(x + offset, cy + tip), (x, cy), (x + offset, cy - tip)],
-                                           dxfattribs=line_attrs)
-                p1, p2 = (x_s, cy), (x_e, cy)
-                rot_deg = 0.0
-            elif style == GradientBandStyle.DIAGONAL:
-                rot_deg = 0.0
+            if is_sheet and width >= 16.0:
+                text_left = x0 + (3.2 if full_start >= origin_x else 2.0)
+                text_right = x1 - (3.2 if full_end <= right else 2.0)
+                if text_right - text_left >= 12.0:
+                    angle = math.atan2(y1 - y0, width)
+                    for message, offset in ((f"LENGTH={length:.2f}", 2.0), (grade, -2.0)):
+                        text(message, (text_left + text_right) / 2 - math.sin(angle) * offset,
+                             (y0 + y1) / 2 + math.cos(angle) * offset, text_right - text_left,
+                             rotation=math.degrees(angle))
+            elif not is_sheet and width >= 14.0:
+                text(f"{grade}  L={length:.2f}", mid_x, center_y, width - 4.0)
 
-            msp.add_line(p1, p2, dxfattribs=line_attrs)
+        if not (is_sheet or is_diamond) or rh <= 4.0:
+            return
 
-            # Draw Parallel Text Labels (LENGTH above, GRADIENT below)
-            x_mid = (x_s + x_e) / 2.0
-            y_mid = (p1[1] + p2[1]) / 2.0
-            length_str = f"LENGTH={span_len_m:.2f}"
-
-            # Offset vectors perpendicular to slope direction
-            rad = math.radians(rot_deg)
-            nx = -math.sin(rad)
-            ny = math.cos(rad)
-
-            # Top label: LENGTH
-            tx1 = x_mid + nx * 1.5
-            ty1 = y_mid + ny * 1.5
-            txt1 = msp.add_text(
-                length_str,
-                dxfattribs={
-                    "height": 1.7,
-                    "rotation": rot_deg,
-                    "layer": layer_name,
-                    "style": "ESP_STYLE",
-                    "color": draw_col,
-                }
-            )
-            txt1.set_placement((tx1, ty1), align=TextEntityAlignment.BOTTOM_CENTER)
-
-            # Bottom label: RISE / FALL / LEVEL
-            tx2 = x_mid - nx * 2.2
-            ty2 = y_mid - ny * 2.2
-            txt2 = msp.add_text(
-                grad_str,
-                dxfattribs={
-                    "height": 1.7,
-                    "rotation": rot_deg,
-                    "layer": layer_name,
-                    "style": "ESP_STYLE",
-                    "color": draw_col,
-                }
-            )
-            txt2.set_placement((tx2, ty2), align=TextEntityAlignment.TOP_CENTER)
+        nodes = [(end, rl1) for _, end, _, _, rl1 in segments]
+        nodes += [(start, rl0) for start, _, _, rl0, _ in (segments if is_diamond else segments[:1])]
+        visible_nodes: list[tuple[float, float]] = []
+        for ch, rl in sorted(nodes, key=lambda node: node[0]):
+            if start_ch - 0.01 <= ch <= end_ch + 0.01 and (not visible_nodes or ch - visible_nodes[-1][0] > 0.05):
+                visible_nodes.append((ch, rl))
+        previous = -math.inf
+        for index, (ch, rl) in enumerate(visible_nodes):
+            x = self._ch_to_x(ch, origin_x, start_ch=start_ch)
+            if x - previous < (5.5 if is_diamond else 6.2):
+                continue
+            if is_diamond:
+                half = max(1.55, min(2.3, rh * 0.24))
+                tip = min(half * 1.15, rh * 0.22)
+                x = max(origin_x + half, min(right - half, x))
+                marker = [(x, bottom + 0.5), (x + half, bottom + tip), (x + half, row_top_y - tip),
+                          (x, row_top_y - 0.5), (x - half, row_top_y - tip), (x - half, bottom + tip)]
+                msp.add_lwpolyline(marker, close=True, dxfattribs=line_attrs)
+                text(f"{rl:.3f}", x, center_y, rh - tip * 1.2, size=1.22, rotation=90)
+                next_x = self._ch_to_x(visible_nodes[index + 1][0], origin_x, start_ch=start_ch)                     if index + 1 < len(visible_nodes) else right
+                if next_x - x >= 20.0 and x + half + 18.0 < right:
+                    text(f"{ch:.2f}", x + half + 0.8, bottom + 0.4, right - x - half, size=1.08,
+                         align=TextEntityAlignment.BOTTOM_LEFT)
+            else:
+                half = max(2.1, min(2.8, (rh - 1.0) * 0.24))
+                x = max(origin_x + half + 0.5, min(right - half - 0.5, x))
+                x_l, x_r = x - half, x + half
+                y_b, y_t = bottom + 0.5, row_top_y - 0.5
+                radius = min(3.0, half * 0.85, (y_t - y_b) * 0.2)
+                bulge = math.tan(math.pi / 8)
+                marker = [(x_l + radius, y_b, 0), (x_r - radius, y_b, bulge),
+                          (x_r, y_b + radius, 0), (x_r, y_t - radius, bulge),
+                          (x_r - radius, y_t, 0), (x_l + radius, y_t, bulge),
+                          (x_l, y_t - radius, 0), (x_l, y_b + radius, bulge)]
+                msp.add_lwpolyline(marker, format="xyb", close=True, dxfattribs=line_attrs)
+                msp.add_line((x, y_b), (x, y_t), dxfattribs=line_attrs)
+                text(f"CH:{ch:.2f}", x - half * 0.5, center_y, rh - 4.0, size=1.17, rotation=90)
+                text(f"FL:{rl:.3f}", x + half * 0.5, center_y, rh - 4.0, size=1.17, rotation=90)
+            previous = x
 
     # -------------------------------------------------------------------------
     # Row 1 — HORIZONTAL GEOMETRY
@@ -2070,257 +1956,82 @@ class ESPDrawer:
         max_y: Optional[float] = None,
         style: CurveBandStyle = CurveBandStyle.RDSO_TRANSITION,
         row_height: Optional[float] = None,
+        track_type: str = "ALL",
     ) -> None:
-        """Draw the horizontal geometry band using the selected curve style."""
+        """Render the canvas curve diagrams and their annotations at paper scale."""
         rh = row_height if row_height is not None else self.row_height
-        cy = row_top_y - rh / 2.0
-        end_ch = start_ch + (draw_length_mm / 1000.0) * self.h_scale
-        max_right_x = origin_x + draw_length_mm
-        legacy_style = style == CurveBandStyle.RDSO_TRANSITION
+        bottom = row_top_y - rh
+        baseline = (bottom + row_top_y) / 2
+        padding = min(1.5, rh * 0.14)
+        orientation = self.band_design.get("bandCurveOrientation", "alternate" if self.template else "api")
+        if style == CurveBandStyle.FULL_CIRCULAR and orientation in ("upward", "downward"):
+            baseline = bottom + padding if orientation == "upward" else row_top_y - padding
+        right = origin_x + draw_length_mm
+        line_attrs = {"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
 
-        if ip_df is None:
-            ip_df = pd.DataFrame()
-
-        def curve_stations(row: Any, tcl: float, trl: float, ccl: float) -> tuple[float, float, float, float]:
-            ip_ch = float(row.get("chainage_m", 0.0))
-            tptc = float(row.get("tptc_chainage_m", ip_ch - tcl / 2.0))
-            tpcc = float(row.get("tpcc_chainage_m", tptc + trl))
-            ctpc = float(row.get("ctpc_chainage_m", tpcc + ccl))
-            ctpt = float(row.get("ctpt_chainage_m", ctpc + trl))
-            return tptc, tpcc, ctpc, ctpt
-
-        # ── 1. Identify Curve Spans to Break Straight Baseline at Curves ─────
-        curve_spans: list[tuple[float, float]] = []
         curves = []
-        if not ip_df.empty:
-            for idx, row in ip_df.iterrows():
-                radius = float(row.get("radius_m", 0.0))
-                tcl = float(row.get("curve_length_m", 0.0))
-                trl = float(row.get("transition_length_m", 0.0))
-                ccl = float(row.get("circular_curve_length_m", 0.0))
-                if ccl <= 0.0:
-                    ccl = max(1.0, tcl - 2.0 * trl)
-                if radius > 0.0 and tcl >= 10.0:
-                    stations = curve_stations(row, tcl, trl, ccl)
-                    if stations[0] < end_ch and stations[-1] > start_ch and stations[0] < stations[-1]:
-                        curves.append((row, radius, tcl, trl, ccl, stations))
-
-                if not legacy_style:
-                    continue
-                ip_ch = float(row.get("chainage_m", 0.0))
-                t_len = float(row.get("tangent_length_m", 0.0))
-                tptc_ch = float(row.get("tptc_chainage_m", max(0.0, ip_ch - t_len)))
-                ctpt_ch = float(row.get("ctpt_chainage_m", ip_ch + t_len))
-                curve_len = float(row.get("curve_length_m", row.get("circular_curve_length_m", row.get("length_m", ctpt_ch - tptc_ch))))
-                if radius <= 0 or curve_len < 20.0:
-                    continue
-                if tptc_ch < end_ch and ctpt_ch > start_ch:
-                    x0 = max(origin_x, self._ch_to_x(tptc_ch, origin_x, start_ch=start_ch))
-                    x1 = min(origin_x + draw_length_mm, self._ch_to_x(ctpt_ch, origin_x, start_ch=start_ch))
-                    if x1 > x0:
-                        curve_spans.append((x0, x1))
-
-        if not legacy_style:
-            curve_spans = [
-                (max(origin_x, self._ch_to_x(stations[0], origin_x, start_ch=start_ch)),
-                 min(max_right_x, self._ch_to_x(stations[-1], origin_x, start_ch=start_ch)))
-                for _, _, _, _, _, stations in curves
-            ]
-        curve_spans.sort(key=lambda s: s[0])
-
-        # Draw straight baseline ONLY on non-curved segments (breaks seamlessly at curves!)
-        curr_x = origin_x
-        for span_x0, span_x1 in curve_spans:
-            if span_x0 > curr_x + 0.1:
-                msp.add_line(
-                    (curr_x, cy),
-                    (span_x0, cy),
-                    dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
-                )
-            curr_x = max(curr_x, span_x1)
-
-        if curr_x < origin_x + draw_length_mm - 0.1:
-            msp.add_line(
-                (curr_x, cy),
-                (origin_x + draw_length_mm, cy),
-                dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
-            )
-
-        if len(curve_spans) == 0:
-            txt_str = msp.add_text(
-                "STRAIGHT ALIGNMENT",
-                dxfattribs={
-                    "height": 2.2,
-                    "layer": "HGEOM",
-                    "style": "ESP_STYLE",
-                    "color": self.COL_RED,
-                }
-            )
-            txt_str.set_placement(
-                (origin_x + draw_length_mm / 2.0, cy + 1.6),
-                align=TextEntityAlignment.BOTTOM_CENTER
-            )
-
-        # ── 2. Draw 3-Compartment Curve Diagrams (TRL, R, CL) inside Horizontal Geometry Row ──
-        drawn_curve_spans: list[tuple[float, float]] = []
-
-        for row, radius, tcl, trl, ccl, stations in curves:
-            tptc_ch, tpcc_ch, ctpc_ch, ctpt_ch = stations
-            x_tptc = self._ch_to_x(tptc_ch, origin_x, start_ch=start_ch)
-            x_tpcc = self._ch_to_x(tpcc_ch, origin_x, start_ch=start_ch)
-            x_ctpc = self._ch_to_x(ctpc_ch, origin_x, start_ch=start_ch)
-            x_ctpt = self._ch_to_x(ctpt_ch, origin_x, start_ch=start_ch)
-
-            bot_y = row_top_y - rh
-            y_top = row_top_y
-
-            # RHS curves rise above the tangent line and LHS curves dip below it.
-            direction = str(row.get("direction", row.get("turn_direction", row.get("turn", "RHS")))).strip().upper()
-            is_lhs = ("L" in direction) or ("LEFT" in direction)
-            if not legacy_style:
-                self._draw_curve_band_variant(
-                    msp, style, (x_tptc, x_tpcc, x_ctpc, x_ctpt), (origin_x, max_right_x),
-                    (bot_y, y_top), is_lhs, radius, tcl, trl, ccl,
-                )
-                drawn_curve_spans.append((max(start_ch, tptc_ch), min(end_ch, ctpt_ch)))
+        source = self.config.get("curve_band_segments")
+        rows = source if source is not None else ([] if ip_df is None else ip_df.to_dict("records"))
+        for row in rows:
+            existing = "EX" in str(row.get("track_type", "")).upper()
+            if track_type != "ALL" and existing != (track_type == "EXISTING"):
                 continue
+            radius = float(row.get("radius_m", 0.0))
+            transition = max(0.0, float(row.get("transition_length_m", 0.0)))
+            total = float(row.get("total_length_m", row.get("curve_length_m", 0.0)))
+            center = float(row.get("chainage_m", 0.0))
+            tptc = float(row.get("ts_chainage_m", row.get("tptc_chainage_m", center - total / 2)))
+            ctpt = float(row.get("st_chainage_m", row.get("ctpt_chainage_m", tptc + total)))
+            if ctpt <= tptc or radius <= 0.0:
+                continue
+            if total <= 0.0:
+                total = ctpt - tptc
+            has_center = ctpt - tptc > 2 * transition
+            tpcc = float(row.get("sc_chainage_m", row.get("tpcc_chainage_m", tptc + transition)))
+            ctpc = float(row.get("cs_chainage_m", row.get("ctpc_chainage_m", ctpt - transition)))
+            if not (tptc <= tpcc <= ctpc <= ctpt):
+                tpcc, ctpc = (tptc + transition, ctpt - transition) if has_center else (tptc, ctpt)
+            center_length = round(ctpc - tpcc, 3)
+            xs = tuple(self._ch_to_x(ch, origin_x, start_ch=start_ch) for ch in (tptc, tpcc, ctpc, ctpt))
+            curves.append((xs, row, radius, total, transition, center_length))
+        curves.sort(key=lambda curve: curve[0][0])
 
-            # 1. Vertical divider lines at transition stations
-            div_xs = [x_tptc, x_ctpt]
-            if trl > 0.0:
-                div_xs.extend([x_tpcc, x_ctpc])
+        def tangent(x0: float, x1: float) -> None:
+            if x1 <= x0:
+                return
+            msp.add_line((x0, baseline), (x1, baseline), dxfattribs=line_attrs)
+            if x1 - x0 >= 18.0:
+                length = (x1 - x0) * self.h_scale / 1000.0
+                label = f"Length = {length:.1f}m" if style == CurveBandStyle.RDSO_PDF else f"STRAIGHT L={length:.1f}"
+                height = min(1.5, (x1 - x0 - 4.0) / (len(label) * 0.65))
+                msp.add_text(label, dxfattribs={**line_attrs, "style": "ESP_STYLE", "height": height}).set_placement(
+                    ((x0 + x1) / 2, baseline + 1.5), align=TextEntityAlignment.BOTTOM_CENTER
+                )
 
-            for vx in div_xs:
-                if origin_x - 0.5 <= vx <= max_right_x + 0.5:
-                    msp.add_line(
-                        (vx, bot_y),
-                        (vx, y_top),
-                        dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
-                    )
+        cursor = origin_x
+        for index, (stations, row, radius, total, transition, center_length) in enumerate(curves):
+            x0, _, _, x1 = stations
+            if x1 <= origin_x:
+                continue
+            if x0 >= right:
+                break
+            tangent(cursor, max(origin_x, x0))
+            cursor = max(cursor, min(x1, right))
+            raw_number = str(row.get("curve_no") or row.get("ip_index") or index + 1).strip()
+            curve_number = re.sub(r"^Curve\s*#?\s*", "", raw_number, flags=re.IGNORECASE).strip() or str(index + 1)
+            direction = str(row.get("direction", row.get("turn_direction", row.get("turn", "")))).strip().upper()
+            is_lhs = "LEFT" in direction or direction in ("L", "LH", "LHS")
+            if orientation in ("upward", "downward"):
+                is_lhs = orientation == "downward"
+            elif orientation == "alternate":
+                number = int(curve_number) if curve_number.isdecimal() and int(curve_number) > 0 else index + 1
+                is_lhs = number % 2 == 0
 
-            h_deflect = max(1.5, (y_top - 0.6) - cy if not is_lhs else cy - (bot_y + 0.6))
-
-            # 2. Render 3 Distinct Compartment Arcs (Convex Arching Geometry matching Indian Railways Legend)
-            # (a) Entry Transition Arc (TPTC to TPCC)
-            if trl > 0.0 and x_tpcc > x_tptc:
-                n_ent = max(15, int((x_tpcc - x_tptc) / 1.0))
-                xs_ent = np.linspace(x_tptc, x_tpcc, n_ent)
-                u_ent = (xs_ent - x_tptc) / (x_tpcc - x_tptc)
-                # Convex arching ramp: takes off directly from baseline cy, flattens at top
-                ramp = (2.0 * u_ent - u_ent ** 2) * h_deflect
-                ys_ent = cy + ramp if not is_lhs else cy - ramp
-                pts_ent = [(float(px), float(py)) for px, py in zip(xs_ent, ys_ent) if origin_x - 0.5 <= px <= max_right_x + 0.5]
-                if len(pts_ent) >= 2:
-                    msp.add_lwpolyline(pts_ent, dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18})
-
-                # Entry text: TRL: ... (in opposite half of compartment)
-                x_ent = (x_tptc + x_tpcc) / 2.0
-                if origin_x <= x_ent <= max_right_x:
-                    y_trl = (cy - (cy - bot_y) * 0.40) if not is_lhs else (cy + (y_top - cy) * 0.40)
-                    msp.add_text(
-                        f"TRL: {trl:.0f}",
-                        dxfattribs={
-                            "height": 2.0,
-                            "layer": "HGEOM",
-                            "style": "ESP_STYLE",
-                            "color": self.COL_RED,
-                        }
-                    ).set_placement((x_ent, y_trl), align=TextEntityAlignment.MIDDLE_CENTER)
-
-            # (b) Circular Curve Arc (TPCC to CTPC)
-            c_start_x = x_tpcc if trl > 0.0 else x_tptc
-            c_end_x   = x_ctpc if trl > 0.0 else x_ctpt
-            if c_end_x > c_start_x:
-                n_circ = max(20, int((c_end_x - c_start_x) / 1.0))
-                xs_circ = np.linspace(c_start_x, c_end_x, n_circ)
-                x_mid = (c_start_x + c_end_x) / 2.0
-                half_chord = (c_end_x - c_start_x) / 2.0
-                u_circ = (xs_circ - x_mid) / half_chord
-                # Full circular curve arc (rising from cy up to peak and returning to cy)
-                circ_profile = np.maximum(0.0, 1.0 - u_circ ** 2) * h_deflect
-                ys_circ = cy + circ_profile if not is_lhs else cy - circ_profile
-                pts_circ = [(float(px), float(py)) for px, py in zip(xs_circ, ys_circ) if origin_x - 0.5 <= px <= max_right_x + 0.5]
-                if len(pts_circ) >= 2:
-                    msp.add_lwpolyline(pts_circ, dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18})
-
-                # Circular text: R: ... (upper) and CL: ... (lower)
-                x_circ = (c_start_x + c_end_x) / 2.0
-                if origin_x <= x_circ <= max_right_x:
-                    msp.add_text(
-                        f"R: {radius:.1f}",
-                        dxfattribs={
-                            "height": 2.0,
-                            "layer": "HGEOM",
-                            "style": "ESP_STYLE",
-                            "color": self.COL_RED,
-                        }
-                    ).set_placement((x_circ, cy + (y_top - cy) * 0.45), align=TextEntityAlignment.MIDDLE_CENTER)
-
-                    msp.add_text(
-                        f"CL: {ccl:.3f}",
-                        dxfattribs={
-                            "height": 2.0,
-                            "layer": "HGEOM",
-                            "style": "ESP_STYLE",
-                            "color": self.COL_RED,
-                        }
-                    ).set_placement((x_circ, cy - (cy - bot_y) * 0.45), align=TextEntityAlignment.MIDDLE_CENTER)
-
-            # (c) Exit Transition Arc (CTPC to CTPT)
-            if trl > 0.0 and x_ctpt > x_ctpc:
-                n_ext = max(15, int((x_ctpt - x_ctpc) / 1.0))
-                xs_ext = np.linspace(x_ctpc, x_ctpt, n_ext)
-                u_ext = (xs_ext - x_ctpc) / (x_ctpt - x_ctpc)
-                # Convex arching descent: flattens at top, returns smoothly to baseline cy
-                ramp_ext = (1.0 - u_ext ** 2) * h_deflect
-                ys_ext = cy + ramp_ext if not is_lhs else cy - ramp_ext
-                pts_ext = [(float(px), float(py)) for px, py in zip(xs_ext, ys_ext) if origin_x - 0.5 <= px <= max_right_x + 0.5]
-                if len(pts_ext) >= 2:
-                    msp.add_lwpolyline(pts_ext, dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18})
-
-                # Exit text: TRL: ... (in opposite half of compartment)
-                x_ext = (x_ctpc + x_ctpt) / 2.0
-                if origin_x <= x_ext <= max_right_x:
-                    y_trl_ext = (cy - (cy - bot_y) * 0.40) if not is_lhs else (cy + (y_top - cy) * 0.40)
-                    msp.add_text(
-                        f"TRL: {trl:.0f}",
-                        dxfattribs={
-                            "height": 2.0,
-                            "layer": "HGEOM",
-                            "style": "ESP_STYLE",
-                            "color": self.COL_RED,
-                        }
-                    ).set_placement((x_ext, y_trl_ext), align=TextEntityAlignment.MIDDLE_CENTER)
-
-            drawn_curve_spans.append((tptc_ch, ctpt_ch))
-
-        # ── Draw 'STRAIGHT' Labels for Tangent Sections Between/Outside Curves ──
-        drawn_curve_spans.sort(key=lambda s: s[0])
-        straight_segments: list[tuple[float, float]] = []
-
-        curr_s = start_ch
-        for (c_start, c_end) in drawn_curve_spans:
-            if c_start > curr_s + 50.0:
-                straight_segments.append((curr_s, c_start))
-            curr_s = max(curr_s, c_end)
-        if end_ch > curr_s + 50.0:
-            straight_segments.append((curr_s, end_ch))
-
-        for (s_start, s_end) in straight_segments:
-            seg_len = s_end - s_start
-            mid_ch = (s_start + s_end) / 2.0
-            x_mid = min(origin_x + draw_length_mm - 15.0, max(origin_x + 15.0, self._ch_to_x(mid_ch, origin_x, start_ch=start_ch)))
-
-            straight_str = f"Length = {seg_len:.1f}m"
-            msp.add_text(
-                straight_str,
-                dxfattribs={
-                    "height": 2.0,
-                    "layer": "HGEOM",
-                    "style": "ESP_STYLE",
-                    "color": self.COL_RED,
-                }
-            ).set_placement((x_mid, cy + 1.5), align=TextEntityAlignment.MIDDLE_CENTER)
+            self._draw_curve_band_variant(
+                msp, style, stations, (origin_x, right), (bottom, row_top_y), baseline, is_lhs,
+                curve_number, row, radius, total, transition, center_length,
+            )
+        tangent(cursor, right)
 
     def _draw_curve_band_variant(
         self,
@@ -2329,92 +2040,206 @@ class ESPDrawer:
         stations: tuple[float, float, float, float],
         x_bounds: tuple[float, float],
         y_bounds: tuple[float, float],
+        baseline: float,
         is_lhs: bool,
+        curve_number: str,
+        row: dict[str, Any],
         radius: float,
-        total_length: float,
-        transition_length: float,
-        circular_length: float,
+        total: float,
+        transition: float,
+        center_length: float,
     ) -> None:
-        x_start, x_entry, x_exit, x_end = stations
+        x0, x1, x2, x3 = stations
+        x1 = min(max(x0, x1), x3)
+        x2 = min(max(x1, x2), x3)
         left, right = x_bounds
         bottom, top = y_bounds
-        baseline = (top + bottom) / 2.0
-        sign = -1.0 if is_lhs else 1.0
-        height = (top - bottom) * 0.38
-        line_attrs = {"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
+        height = top - bottom
+        sign = -1 if is_lhs else 1
+        pad = min(1.5, height * 0.14)
+        half_available = max(3.0, height / 2 - pad)
+        visible_start, visible_end = max(left, x0), min(right, x3)
+        width = visible_end - visible_start
+        box_bottom, box_top = bottom + min(height * 0.15, 1.5), top - min(height * 0.15, 1.5)
+        attrs = {"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
 
-        def line(x0: float, y0: float, x1: float, y1: float) -> None:
-            if x0 == x1:
-                if left <= x0 <= right and y0 != y1:
-                    msp.add_line((x0, y0), (x1, y1), dxfattribs=line_attrs)
-                return
-            start, end = max(left, x0), min(right, x1)
-            if start < end:
-                slope = (y1 - y0) / (x1 - x0)
-                msp.add_line(
-                    (start, y0 + slope * (start - x0)), (end, y0 + slope * (end - x0)),
-                    dxfattribs=line_attrs,
-                )
+        def line(a: float, ya: float, b: float, yb: float, weight: int = 18) -> None:
+            start, end = max(left, a), min(right, b)
+            if a == b:
+                if left <= a <= right and ya != yb:
+                    msp.add_line((a, ya), (b, yb), dxfattribs={**attrs, "lineweight": weight})
+            elif start < end:
+                slope = (yb - ya) / (b - a)
+                msp.add_line((start, ya + slope * (start - a)), (end, ya + slope * (end - a)),
+                             dxfattribs={**attrs, "lineweight": weight})
 
-        def arc(x0: float, x1: float, y: float, rise: float) -> None:
-            start, end = max(left, x0), min(right, x1)
+        def sample(a: float, ya: float, cx: float, cy: float, b: float, yb: float, steps: int) -> None:
+            start, end = max(left, a), min(right, b)
             if start >= end:
                 return
-            midpoint = (x0 + x1) / 2.0
-            sagitta = min(rise, (x1 - x0) / 2.0)
-            fitted = self._fit_arc_from_3_points((x0, y), (midpoint, y + sign * sagitta), (x1, y))
-            if fitted is None:
-                line(x0, y, x1, y)
+            t = np.linspace(0.0, 1.0, steps + 1)
+            xs = (1 - t) ** 2 * a + 2 * (1 - t) * t * cx + t ** 2 * b
+            ys = (1 - t) ** 2 * ya + 2 * (1 - t) * t * cy + t ** 2 * yb
+            visible = np.concatenate(([start], xs[(xs > start) & (xs < end)], [end]))
+            msp.add_lwpolyline(zip(visible, np.interp(visible, xs, ys)), dxfattribs=attrs)
+
+        def label(message: str, a: float, b: float, y: float, min_width: float = 10.0, size: float = 1.5) -> None:
+            start, end = max(left, a), min(right, b)
+            if end - start < min_width:
                 return
-            center, arc_radius, start_angle, end_angle = fitted
-            if start != x0 or end != x1:
-                angles = []
-                for x in (start, end):
-                    dx = x - center[0]
-                    dy = sign * math.sqrt(max(0.0, arc_radius ** 2 - dx ** 2))
-                    angles.append(math.degrees(math.atan2(dy, dx)) % 360.0)
-                start_angle, end_angle = angles if is_lhs else reversed(angles)
-            msp.add_arc(center, arc_radius, start_angle, end_angle, dxfattribs=line_attrs)
-
-        def label(value: str, start: float, end: float, y: float) -> None:
-            start, end = max(left, start), min(right, end)
-            text_height = min(1.8, (top - bottom) * 0.18, (end - start) / (len(value) * 0.65))
+            text_height = min(size, height * 0.18, (end - start - 3) / (len(message) * 0.65))
             if text_height >= 0.6:
-                msp.add_text(
-                    value,
-                    dxfattribs={"layer": "HGEOM", "color": self.COL_RED, "style": "ESP_STYLE", "height": text_height},
-                ).set_placement(((start + end) / 2.0, y), align=TextEntityAlignment.MIDDLE_CENTER)
+                msp.add_text(message, dxfattribs={**attrs, "style": "ESP_STYLE", "height": text_height}).set_placement(
+                    ((start + end) / 2, y), align=TextEntityAlignment.MIDDLE_CENTER
+                )
 
-        label_y = baseline - sign * height * 0.7
-        if style == CurveBandStyle.RDSO_PDF:
-            arc(x_start, x_end, baseline, height)
-            dividers = [x_start, x_end]
-            if transition_length > 0 and x_start < x_entry < x_exit < x_end:
-                dividers.extend((x_entry, x_exit))
-                label(f"TRL: {transition_length:.0f}", x_start, x_entry, label_y)
-                label(f"TRL: {transition_length:.0f}", x_exit, x_end, label_y)
+        def rectangle(a: float, b: float, ya: float, yb: float, transparency: Optional[float] = None) -> None:
+            a, b = max(left, a), min(right, b)
+            if a >= b:
+                return
+            if transparency is not None:
+                solid = msp.add_solid(((a, ya), (b, ya), (a, yb), (b, yb)), dxfattribs=attrs)
+                solid.transparency = transparency
+            msp.add_lwpolyline(((a, ya), (b, ya), (b, yb), (a, yb)), close=True, dxfattribs=attrs)
+
+        if style == CurveBandStyle.RDSO_TRANSITION:
+            shoulder = baseline + sign * half_available * 0.42
+            peak = baseline + sign * half_available * 0.96
+            for x in (x0, x3):
+                line(x, bottom + 1, x, top - 1, weight=13)
+            if x1 - x0 > 1.5:
+                line(x1, baseline, x1, peak, weight=13)
+            if x3 - x2 > 1.5:
+                line(x2, baseline, x2, peak, weight=13)
+            for a, ya, cx, cy, b, yb, steps in (
+                (x0, baseline, x0 * 0.35 + x1 * 0.65, baseline, x1, shoulder, 12),
+                (x1, shoulder, (x1 + x2) / 2, 2 * peak - shoulder, x2, shoulder, 20),
+                (x2, shoulder, x2 * 0.65 + x3 * 0.35, baseline, x3, baseline, 12),
+            ):
+                if b - a > 1.0:
+                    sample(a, ya, cx, cy, b, yb, steps)
+                else:
+                    line(a, ya, b, yb)
+            if transition > 0:
+                for a, b in ((x0, x1), (x2, x3)):
+                    label(f"TRL {transition:.0f}", a, b, baseline - sign * half_available * 0.32, 8.0)
+            dome_mid = (baseline + peak) / 2
+            if min(right, x2) - max(left, x1) >= 11.0:
+                offset = max(1.3 * 0.68, min(2.0, half_available * 0.34)) * 0.85
+                label(f"R {radius:.1f}", x1, x2, dome_mid + offset, 11.0, 1.3)
+                label(f"CL {center_length:.2f}", x1, x2, dome_mid - offset, 11.0, 1.3)
             else:
-                x_entry, x_exit = x_start, x_end
-            for x in dividers:
-                line(x, bottom, x, top)
-            label(f"R: {radius:.1f}  CL: {circular_length:.3f}", x_entry, x_exit, label_y)
+                label(f"R {radius:.0f}", x0, x3, dome_mid)
             return
 
-        if style == CurveBandStyle.SLOPED_TRANSITION and x_start < x_entry < x_exit < x_end:
-            shoulder = baseline + sign * height * 0.5
-            line(x_start, baseline, x_entry, shoulder)
-            arc(x_entry, x_exit, shoulder, height * 0.5)
-            line(x_exit, shoulder, x_end, baseline)
-        elif style == CurveBandStyle.BLOCK_ENVELOPE:
-            edge = baseline + sign * height
-            line(x_start, baseline, x_start, edge)
-            line(x_start, edge, x_end, edge)
-            line(x_end, edge, x_end, baseline)
+        if style == CurveBandStyle.RDSO_PDF:
+            edge = top - 0.5 if sign > 0 else bottom + 0.5
+            if self.band_design.get("showCurveDetailBox", True):
+                for x in sorted({x0, x1, x2, x3}):
+                    line(x, bottom, x, top, weight=13)
+            if x1 - x0 > 0.8:
+                sample(x0, baseline, x0 + (x1 - x0) * 0.18, edge, x1, edge, 16)
+            if x2 - x1 > 0.8:
+                sample(x1, baseline, (x1 + x2) / 2, 2 * edge - baseline, x2, baseline, 24)
+            if x3 - x2 > 0.8:
+                sample(x2, edge, x3 - (x3 - x2) * 0.18, edge, x3, baseline, 16)
+            opposite_y = baseline - sign * max(1.5 * 0.65, height * 0.24)
+            label(f"R: {radius:.1f}", x1, x2, baseline + sign * max(1.5 * 0.65, height * 0.22))
+            label(f"CL: {max(0.0, total - 2 * transition):.3f}", x1, x2, opposite_y)
+            if transition > 0:
+                trl = f"{transition:.1f}".removesuffix(".0")
+                label(f"TRL: {trl}", x0, x1, opposite_y)
+                label(f"TRL: {trl}", x2, x3, opposite_y)
+            return
+
+        if style == CurveBandStyle.TRAPEZOID:
+            shoulder = baseline + sign * half_available * 0.85
+            line(x0, baseline, x1, shoulder)
+            line(x1, shoulder, x2, shoulder)
+            line(x2, shoulder, x3, baseline)
+            for x in sorted({x1, x2}):
+                if x0 < x < x3:
+                    line(x, baseline, x, shoulder, weight=13)
+            label(f"R {radius:.0f}  CL {center_length:.1f}", x1, x2, (baseline + shoulder) / 2, 12.0)
+            return
+
+        if style == CurveBandStyle.FULL_CIRCULAR:
+            full_height = self.band_design.get("bandCurveOrientation") in ("upward", "downward")
+            available = max(4.0, height - 2 * pad) * 0.94 if full_height else half_available * 0.96
+            peak = baseline + sign * available
+            sample(x0, baseline, (x0 + x3) / 2, 2 * peak - baseline, x3, baseline, 28)
+            if not self.band_design.get("showCurveDetailBox", True) or width < 26.0 or available < 7.0:
+                label(f"Curve #{curve_number}  R={radius:.0f}m", x0, x3, (baseline + peak) / 2)
+                return
+            y0 = min(baseline, peak) + (1.5 if sign > 0 else available * 0.22)
+            y1 = max(baseline, peak) - (available * 0.22 if sign > 0 else 1.5)
+            box_width = min(width * 0.72, max(28.0, width * 0.56))
+            box_left = max(left + 2.0, min(right - box_width - 2.0, (visible_start + visible_end - box_width) / 2))
+            box_right = box_left + box_width
+            rectangle(box_left, box_right, y0, y1)
+            delta = abs(float(row.get("deflection_deg", 0.0)))
+            seconds = round(delta * 3600)
+            degrees, residual = divmod(seconds, 3600)
+            minutes, seconds = divmod(residual, 60)
+            degree = round(1750.0 / radius, 3)
+            shift = round(transition ** 2 / (24 * radius), 3)
+            tangent_length = (radius + shift) * math.tan(math.radians(delta) / 2) + transition / 2 if delta else 0.0
+            direction = str(row.get("direction", "")).upper()
+            turn = " (L.H)" if direction in ("LEFT", "LH", "LHS") else " (R.H)" if direction in ("RIGHT", "RH", "RHS") else ""
+            labels = [
+                f"Curve No- {curve_number}", f"\u0394: {degrees}\u00b0{minutes:02d}'{seconds:02d}\"{turn}",
+                f"R- {radius:.1f}m, D- {degree:.2f}\u00b0",
+                f"TL: {tangent_length:.2f}m, CL: {center_length:.2f}m",
+                f"TRL: {transition:.1f}m, TCL: {total:.2f}m",
+            ]
+            if y1 - y0 >= 15.0:
+                labels.append(f"SHIFT: {shift:.3f} m")
+            count = min(len(labels), max(2, math.floor((y1 - y0) / 2.3)))
+            step = (y1 - y0) / (count + 0.4)
+            for i, message in enumerate(labels[:count]):
+                label(message, box_left, box_right, y1 - step * (i + 0.7), size=1.12)
+            return
+
+        if style == CurveBandStyle.SLOPED_TRANSITION:
+            # This API-only option is intentionally separate from the canvas trapezoid.
+            shoulder = baseline + sign * height * 0.19
+            if x0 < x1 < x2 < x3:
+                line(x0, baseline, x1, shoulder)
+                arc_start, arc_end, arc_y = x1, x2, shoulder
+                line(x2, shoulder, x3, baseline)
+            else:
+                arc_start, arc_end, arc_y = x0, x3, baseline
+            rise = min(height * 0.19, (arc_end - arc_start) / 2)
+            fit = self._fit_arc_from_3_points((arc_start, arc_y), ((arc_start + arc_end) / 2, arc_y + sign * rise),
+                                             (arc_end, arc_y))
+            if fit and left <= arc_start and arc_end <= right:
+                center, r, a0, a1 = fit
+                msp.add_arc(center, r, a0, a1, dxfattribs=attrs)
+            else:
+                sample(arc_start, arc_y, (arc_start + arc_end) / 2, arc_y + 2 * sign * rise, arc_end, arc_y, 20)
+            label(f"R: {radius:.1f}  L: {total:.1f}", x0, x3, baseline - sign * height * 0.27)
+            return
+
+        if style == CurveBandStyle.BLOCK_ENVELOPE:
+            rectangle(visible_start, visible_end, box_bottom, box_top, transparency=0.90)
+            rectangle(x1, x2, box_bottom, box_top, transparency=0.76)
         elif style == CurveBandStyle.MINIMAL_LINE:
-            line(x_start, baseline, x_end, baseline)
-        else:
-            arc(x_start, x_end, baseline, height)
-        label(f"R: {radius:.1f}  L: {total_length:.1f}", x_start, x_end, label_y)
+            line(visible_start, baseline, visible_end, baseline)
+            for x in (visible_start, visible_end):
+                line(x, box_bottom, x, box_top)
+        elif style == CurveBandStyle.LEGACY_ARC:
+            entry, exit = max(visible_start, x1), min(visible_end, x2)
+            if entry < exit:
+                line(visible_start, box_bottom, entry, box_top - 1)
+                line(entry, box_top - 1, exit, box_top - 1)
+                line(exit, box_top - 1, visible_end, box_bottom)
+            else:
+                sample(visible_start, box_bottom, (visible_start + visible_end) / 2, box_top,
+                       visible_end, box_bottom, 16)
+
+        degree = round(1750.0 / radius, 3)
+        radius_text = f"{radius:.0f}" if radius.is_integer() else f"{radius:.2f}"
+        label(f"Curve #{curve_number}  R={radius_text}m  D={degree:.2f}  L={total:.2f}", x0, x3, baseline, 12.0)
 
     # -------------------------------------------------------------------------
     # Data Band Orchestrator
@@ -2486,11 +2311,14 @@ class ESPDrawer:
 
         exg_grad_path_str = self.config.get("paths", {}).get("existing_gradient_excel_path")
         has_exg_grad_file = bool(exg_grad_path_str and Path(exg_grad_path_str).exists())
+        saved_curves = bool(self.config.get("curve_band_segments"))
+        saved_gradients = self.config.get("gradient_band_segments") or []
+        saved_existing_gradients = any("EX" in str(row.get("track_type", "")).upper() for row in saved_gradients)
 
         candidate_bands: list[dict[str, Any]] = [
-            {"id": "vgeom", "label": "VERTICAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": (vip_df is not None and not vip_df.empty) or _has_valid_data(fl)},
-            {"id": "exg_vgeom", "label": "EXISTING VERTICAL GEOMETRY", "color": self.COL_BLACK, "is_geom": True, "available": has_exg_grad_file or _has_valid_data(efl) or _has_valid_data(erl)},
-            {"id": "hgeom", "label": "HORIZONTAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": (ip_df is not None and not ip_df.empty)},
+            {"id": "vgeom", "label": "VERTICAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": bool(saved_gradients) or (vip_df is not None and not vip_df.empty) or _has_valid_data(fl)},
+            {"id": "exg_vgeom", "label": "EXISTING VERTICAL GEOMETRY", "color": self.COL_BLACK, "is_geom": True, "available": saved_existing_gradients or has_exg_grad_file or _has_valid_data(efl) or _has_valid_data(erl)},
+            {"id": "hgeom", "label": "HORIZONTAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": saved_curves or (ip_df is not None and not ip_df.empty)},
             {"id": "cut_fill", "label": "PRO. BANK/CUTTING (THROUGH) PROP. DN MAIN", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(cf)},
             {"id": "diff_prl_erl", "label": "DIF. BETWEEN PROP. DN MAIN (THROUGH) RAIL LEVEL & EXG. UP MAIN RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(diff)},
             {"id": "prl", "label": "PROPOSED RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(prl)},
@@ -2500,9 +2328,6 @@ class ESPDrawer:
             {"id": "egl", "label": "GROUND LINE (Pro. DN line-1)", "color": self.COL_BLACK, "is_geom": False, "available": _has_valid_data(egl)},
             {"id": "chainage", "label": "CHAINAGE", "color": self.COL_BLACK, "is_geom": False, "available": len(chainages) > 0},
         ]
-
-        if self.template is None:
-            return [b for b in candidate_bands if b["available"] and (b["id"] != "exg_vgeom" or has_exg_grad_file)]
 
         def _resolve_band_id(k_str: str, lbl_str: str) -> str:
             s = f"{k_str} {lbl_str}".lower()
@@ -2551,7 +2376,7 @@ class ESPDrawer:
             key = str(band.get("key") or band.get("id") or band.get("field_name") or "")
             label = str(band.get("label") or band.get("title") or band.get("name") or "")
             band_id = _resolve_band_id(key, label)
-            if band_id not in ("hgeom", "vgeom"):
+            if band_id not in ("hgeom", "vgeom", "exg_vgeom"):
                 continue
             style = BandRenderStyle.model_validate(band).render_style
             if style:
@@ -2559,10 +2384,10 @@ class ESPDrawer:
             # Without a template, use a type-based fallback only for an unambiguous row.
             configured_type_styles[band_id] = None if band_id in configured_type_styles else style
 
-        def _set_geometry_style(band: dict[str, Any], template_band: Any = None) -> None:
+        def _set_geometry_style(band: dict[str, Any], template_band: Any = None, previous_gradient: bool = False) -> None:
             if band["id"] == "hgeom":
                 field, style_type = "curve_style", CurveBandStyle
-            elif band["id"] == "vgeom":
+            elif band["id"] in ("vgeom", "exg_vgeom"):
                 field, style_type = "gradient_style", GradientBandStyle
             else:
                 return
@@ -2572,12 +2397,19 @@ class ESPDrawer:
             if template_band is None and configured is None:
                 configured = configured_type_styles.get(band["id"])
             profile = getattr(self.template, "profile_viewport", None)
+            saved_style = getattr(self.saved_geometry_styles, field)
+            if previous_gradient and row_key == "proposed_gradient_2" and band["id"] == "vgeom":
+                # The canvas alternates the second proposed row unless that row has its own style.
+                saved_style = (GradientBandStyle.RDSO_SLOPE
+                               if saved_style in (GradientBandStyle.DIAGONAL, GradientBandStyle.RDSO_PDF)
+                               else GradientBandStyle.DIAGONAL)
             for style in (
                 getattr(self.geometry_styles, field),
-                getattr(self.template, field, None),
-                getattr(profile, field, None),
                 configured if self.config.get("custom_bands_explicit") else None,
                 getattr(template_band, "render_style", None),
+                saved_style,
+                getattr(self.template, field, None),
+                getattr(profile, field, None),
                 configured,
             ):
                 if style:
@@ -2588,12 +2420,17 @@ class ESPDrawer:
                         continue
 
         if self.template is None:
-            for band in candidate_bands:
+            available = [
+                band for band in candidate_bands
+                if band["available"] and (band["id"] != "exg_vgeom" or has_exg_grad_file)
+            ]
+            for band in available:
                 _set_geometry_style(band)
-            return [b for b in candidate_bands if b["available"]]
+            return available
 
         cand_dict = {b["id"]: b for b in candidate_bands}
         ordered_bands: list[dict[str, Any]] = []
+        previous_gradient = False
         for t_band in (getattr(self.template, "data_bands", None) or []):
             if not getattr(t_band, "enabled", True):
                 continue
@@ -2601,15 +2438,21 @@ class ESPDrawer:
             lbl = getattr(t_band, "label", None) or getattr(t_band, "title", None) or k
             h_mm = getattr(t_band, "height_mm", None) or getattr(t_band, "heightMm", None)
             mapped_id = _resolve_band_id(k, lbl)
+            track_type = str(getattr(t_band, "track_type", "") or "").strip().upper()
+            if mapped_id in ("vgeom", "exg_vgeom") and track_type in ("EXISTING", "PROPOSED"):
+                mapped_id = "exg_vgeom" if track_type == "EXISTING" else "vgeom"
             if mapped_id in cand_dict:
                 b_info = dict(cand_dict[mapped_id])
+                if track_type in ("ALL", "EXISTING", "PROPOSED"):
+                    b_info["track_type"] = track_type
                 if lbl:
                     b_info["label"] = lbl
                 if h_mm and float(h_mm) > 0:
                     b_info["height_mm"] = float(h_mm)
                 if b_info["available"]:
-                    _set_geometry_style(b_info, t_band)
+                    _set_geometry_style(b_info, t_band, previous_gradient)
                     ordered_bands.append(b_info)
+                    previous_gradient = previous_gradient or mapped_id in ("vgeom", "exg_vgeom")
             else:
                 custom_col = self._resolve_custom_profile_column(profile_df, k, lbl)
                 if custom_col is not None:
@@ -2775,6 +2618,10 @@ class ESPDrawer:
             msp, vip_df, chainages, egl, fl, origin_x, origin_y, total_h
         )
 
+        existing_vips = None
+        if "gradient_band_segments" not in self.config and any(band["id"] == "exg_vgeom" for band in active_bands):
+            existing_vips = self._resolve_existing_vip_df(chainages, efl, erl)
+
         # ── Render active band contents ──────────────────────────────────────
         for r_idx, band in enumerate(active_bands):
             b_id = band["id"]
@@ -2783,17 +2630,21 @@ class ESPDrawer:
             row_cy = (row_top_y + row_bot_y) / 2.0
 
             row_h_cur = row_top_y - row_bot_y
-            if b_id == "vgeom":
+            if b_id in ("vgeom", "exg_vgeom"):
                 self._draw_vertical_geometry_row(
-                    msp, vip_df, origin_x, row_top_y, draw_length_mm=draw_length_mm, start_ch=start_ch,
+                    msp, existing_vips if b_id == "exg_vgeom" else vip_df, origin_x, row_top_y,
+                    draw_length_mm=draw_length_mm, start_ch=start_ch,
                     style=band.get("render_style", GradientBandStyle.RDSO_SLOPE),
-                    row_height=band.get("height_mm") if "render_style" in band else None,
+                    row_height=row_h_cur,
+                    color=band.get("color"),
+                    track_type=band.get("track_type") or ("EXISTING" if b_id == "exg_vgeom" else "PROPOSED"),
                 )
             elif b_id == "hgeom":
                 self._draw_horizontal_geometry_row(
                     msp, ip_df, origin_x, row_top_y, draw_length_mm=draw_length_mm, start_ch=start_ch, max_y=max_y,
                     style=band.get("render_style", CurveBandStyle.RDSO_TRANSITION),
-                    row_height=band.get("height_mm") if "render_style" in band else None,
+                    row_height=row_h_cur,
+                    track_type=band.get("track_type", "ALL"),
                 )
             elif b_id == "cut_fill":
                 max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))

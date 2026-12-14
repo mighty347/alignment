@@ -235,6 +235,8 @@ def _build_brownfield_session_config(
     drawing_cfg["generate_sheet_drawings"] = payload.generate_sheet_drawings
     drawing_cfg["export_pdf"] = payload.export_pdf
     drawing_cfg.update(payload.model_dump(include={"curve_style", "gradient_style"}, exclude_none=True))
+    cfg["gradient_band_segments"] = bundle.gradients_df.to_dict("records")
+    cfg["curve_band_segments"] = bundle.curves_df.to_dict("records")
 
     project_cfg["name"] = pm.project_name
     project_cfg["mode"] = "brownfield"

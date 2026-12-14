@@ -53,7 +53,7 @@ def test_unrecognized_optional_dxf_styles_fall_back() -> None:
 @pytest.mark.parametrize(
     ("viewport_styles", "expected_styles"),
     [
-        ({"curveStyle": "rdso_pdf", "gradientStyle": "rdso_pdf"}, ["rdso_pdf", "rdso_pdf", "rdso_pdf"]),
+        ({"curveStyle": "rdso_pdf", "gradientStyle": "rdso_pdf"}, ["rdso_transition", "stepped", "rdso_pdf"]),
         ({}, ["rdso_transition", "stepped", "rdso_slope"]),
     ],
 )
@@ -67,7 +67,7 @@ def test_greenfield_dxf_resolves_styles_for_each_band(
         "dataBands": [
             {"key": "horizontal_geometry", "label": "Horizontal geometry", "renderStyle": "rdso"},
             {"key": "proposed_gradient", "label": "Proposed gradient", "renderStyle": "rdso"},
-            {"key": "existing_gradient", "label": "Existing gradient", "renderStyle": "rdso"},
+            {"key": "existing_gradient", "label": "Existing gradient"},
         ],
     })
     drawer = ESPDrawer({
@@ -75,15 +75,159 @@ def test_greenfield_dxf_resolves_styles_for_each_band(
         "custom_bands": [
             {"id": "horizontal_geometry", "title": "Horizontal geometry", "renderStyle": "rdso"},
             {"id": "Proposed-Gradient", "title": "Proposed gradient", "renderStyle": "stepped"},
-            {"id": "existing_gradient", "title": "Existing gradient", "renderStyle": "rdso"},
         ],
     }, template=template)
     levels = np.array([100.0, 101.0])
     bands = drawer.resolve_active_bands(
         np.array([0.0, 20.0]), levels, levels,
         ip_df=pd.DataFrame({"chainage_m": [10.0]}),
+        profile_df=pd.DataFrame({"chainage_m": [0.0, 20.0], "existing_rail_level_m": levels}),
     )
-    assert [band["render_style"] for band in bands] == expected_styles
+    assert [
+        band.get("render_style", "rdso_slope") for band in bands
+    ] == expected_styles
+
+
+@pytest.mark.parametrize(
+    ("selection", "canonical", "arcs", "polylines", "solids"),
+    [
+        ("transition-circular-arc", "rdso_transition", 0, 3, 0),
+        ("rdso_sheet", "rdso_pdf", 0, 3, 0),
+        ("circular-only", "full_circular", 0, 1, 0),
+        ("trapezoid", "trapezoid", 0, 0, 0),
+        ("transition-block", "block_envelope", 0, 2, 2),
+        ("arc", "arc", 0, 0, 0),
+        ("minimal", "minimal_line", 0, 0, 0),
+        ("sloped_transition", "sloped_transition", 1, 0, 0),
+    ],
+)
+def test_selected_curve_style_renders_expected_geometry(
+    selection: str, canonical: str, arcs: int, polylines: int, solids: int,
+) -> None:
+    assert GeometryBandStyles(curveStyle=selection).curve_style == canonical
+    template = LSectionSheetTemplate.model_validate({
+        "id": "test-template", "name": "Test Template",
+        "dataBands": [{"key": "hgeom", "label": "Horizontal Geometry", "curveStyle": selection}],
+        "sidebar": {"lsectionDesignOptions": {
+            "bandCurveStyle": "minimal", "showCurveDetailBox": selection != "circular-only",
+        }},
+    })
+    drawer = ESPDrawer({}, template=template)
+    curves = pd.DataFrame([{
+        "chainage_m": 600.0, "radius_m": 700.0, "curve_length_m": 600.0, "tangent_length_m": 300.0,
+        "transition_length_m": 100.0, "circular_curve_length_m": 400.0, "direction": "RIGHT",
+    }])
+    chainages = np.arange(0.0, 1501.0, 20.0)
+    levels = np.full(len(chainages), 100.0)
+    band, = drawer.resolve_active_bands(chainages, levels, levels, ip_df=curves)
+    assert band["render_style"] == canonical
+    drawing = ezdxf.new().modelspace()
+    drawer._draw_horizontal_geometry_row(drawing, curves, 0.0, 20.0, 300.0, style=band["render_style"])
+    assert len(drawing.query("ARC")) == arcs
+    assert len(drawing.query("LWPOLYLINE")) == polylines
+    assert len(drawing.query("SOLID")) == solids
+    lines = list(drawing.query("LINE"))
+    if selection in ("trapezoid", "arc"):
+        top, = [line for line in lines if line.dxf.start.x == 80.0 and line.dxf.end.x == 160.0]
+        assert top.dxf.start.y == top.dxf.end.y > 11.0
+        if selection == "trapezoid":
+            assert {line.dxf.start.x for line in lines if line.dxf.start.x == line.dxf.end.x} == {80.0, 160.0}
+    if selection == "minimal":
+        assert {line.dxf.start.x for line in lines if line.dxf.start.x == line.dxf.end.x} == {60.0, 180.0}
+    if selection in ("rdso_sheet", "transition-circular-arc", "circular-only"):
+        point_counts = [len(entity) for entity in drawing.query("LWPOLYLINE")]
+        assert point_counts == {
+            "rdso_sheet": [17, 25, 17],
+            "transition-circular-arc": [13, 21, 13],
+            "circular-only": [29],
+        }[selection]
+
+
+@pytest.mark.parametrize(
+    ("selection", "canonical", "diagonal", "step", "pvi"),
+    [
+        ("rdso-pvi-diamond", "rdso_slope", True, False, True),
+        ("rdso_sheet", "rdso_pdf", True, False, True),
+        ("diagonal", "diagonal", True, False, False),
+        ("stepped", "stepped", False, True, False),
+        ("flat", "flat_label", False, False, False),
+    ],
+)
+def test_selected_gradient_style_renders_expected_geometry(
+    selection: str, canonical: str, diagonal: bool, step: bool, pvi: bool,
+) -> None:
+    assert GeometryBandStyles(gradientStyle=selection).gradient_style == canonical
+    template = LSectionSheetTemplate.model_validate({
+        "id": "test-template", "name": "Test Template",
+        "dataBands": [{"key": "vgeom", "label": "Vertical Geometry"}],
+        "sidebar": {"lsectionDesignOptions": {"bandGradientStyle": selection}},
+    })
+    drawer = ESPDrawer({}, template=template)
+    vips = pd.DataFrame({"chainage_m": [0.0, 1000.0], "elevation_m": [100.0, 105.0]})
+    chainages = np.arange(0.0, 1001.0, 20.0)
+    levels = np.full(len(chainages), 100.0)
+    band, = drawer.resolve_active_bands(chainages, levels, levels, vip_df=vips)
+    assert band["render_style"] == canonical
+    drawing = ezdxf.new().modelspace()
+    drawer._draw_vertical_geometry_row(drawing, vips, 0.0, 20.0, 200.0, style=band["render_style"])
+    lines = list(drawing.query("LINE"))
+    assert any(line.dxf.start.x != line.dxf.end.x and line.dxf.start.y != line.dxf.end.y for line in lines) == diagonal
+    assert any(line.dxf.start.x == line.dxf.end.x == 100.0 for line in lines) == step
+    assert bool(drawing.query("LWPOLYLINE")) == pvi
+    assert any(text.dxf.rotation for text in drawing.query("TEXT") if text.dxf.text.startswith("LENGTH=")) == (
+        selection == "rdso_sheet"
+    )
+    if selection in ("diagonal", "stepped", "flat"):
+        dividers = {line.dxf.start.x for line in lines if line.dxf.color == drawer.COL_GREY}
+        assert dividers == {0.0, 200.0}
+        assert any(text.dxf.text == "CH 0 FL 100.000" and text.dxf.rotation == 90 for text in drawing.query("TEXT"))
+    if selection == "diagonal":
+        diagonal_line, = [line for line in lines if line.dxf.start.x != line.dxf.end.x]
+        assert (diagonal_line.dxf.start.y, diagonal_line.dxf.end.y) == (3.5, 18.5)
+
+
+def test_request_styles_without_template() -> None:
+    drawer = ESPDrawer({"drawing": {"curveStyle": "full_circular", "gradientStyle": "stepped"}})
+    levels = np.array([100.0, 101.0])
+    bands = drawer.resolve_active_bands(np.array([0.0, 20.0]), levels, levels,
+                                        ip_df=pd.DataFrame({"chainage_m": [10.0]}))
+    styles = {band["id"]: band.get("render_style") for band in bands}
+    assert styles["hgeom"] == "full_circular"
+    assert styles["vgeom"] == "stepped"
+
+
+def test_dxf_keeps_saved_gradient_boundaries_and_labels() -> None:
+    drawer = ESPDrawer({"gradient_band_segments": [
+        {"start_chainage_m": 0.0, "end_chainage_m": 100.0, "length_m": 100.0,
+         "start_rl_m": 100.0, "end_rl_m": 101.0, "track_type": "PROPOSED"},
+        {"start_chainage_m": 100.0, "end_chainage_m": 200.0, "length_m": 100.0,
+         "start_rl_m": 101.0, "end_rl_m": 102.0, "track_type": "PROPOSED"},
+    ]})
+    drawing = ezdxf.new().modelspace()
+    drawer._draw_vertical_geometry_row(
+        drawing, None, 0.0, 20.0, 40.0,
+        style=GeometryBandStyles(gradientStyle="diagonal").gradient_style,
+    )
+    boundaries = [line.dxf.start.x for line in drawing.query("LINE") if line.dxf.color == drawer.COL_GREY]
+    assert boundaries == [0.0, 20.0, 40.0]
+    labels = [entity.dxf.text for entity in drawing.query("TEXT")]
+    assert labels.count("RISE 1 IN 100  L=100.00") == 2
+    assert "CH 100 FL 101.000" in labels
+
+
+def test_second_proposed_gradient_keeps_the_canvas_default() -> None:
+    template = LSectionSheetTemplate.model_validate({
+        "id": "test-template", "name": "Test Template",
+        "sidebar": {"lsectionDesignOptions": {"bandGradientStyle": "diagonal"}},
+        "dataBands": [
+            {"key": "proposed_gradient", "label": "Proposed Gradient"},
+            {"key": "proposed_gradient_2", "label": "Second Proposed Gradient"},
+        ],
+    })
+    drawer = ESPDrawer({}, template=template)
+    levels = np.array([100.0, 101.0])
+    bands = drawer.resolve_active_bands(np.array([0.0, 20.0]), levels, levels)
+    assert [band["render_style"] for band in bands] == ["diagonal", "rdso_slope"]
 
 
 def _build_bundle(
@@ -320,8 +464,9 @@ def test_generate_and_poll_standalone_service(
     assert list((tmp_path / "outputs").glob("gf_composite_*")) == []
 
 
+@pytest.mark.parametrize("use_saved_editor_styles", [False, True])
 def test_greenfield_generate_returns_downloadable_dxf_from_ui_payload(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_saved_editor_styles: bool,
 ) -> None:
     version_id = str(uuid.uuid4())
     bundle = _build_bundle(version_id)
@@ -345,14 +490,31 @@ def test_greenfield_generate_returns_downloadable_dxf_from_ui_payload(
     app.include_router(gf_router.router)
     app.mount("/outputs", StaticFiles(directory=outputs_dir))
 
+    payload: dict[str, Any] = {
+        "versionId": version_id,
+        "generate_complete_profile": False,
+        "generate_sheet_drawings": False,
+    }
+    if use_saved_editor_styles:
+        payload["activeTemplate"] = {
+            "id": "editor-template", "name": "Editor template",
+            "dataBands": [
+                {"key": "hgeom", "label": "Horizontal Geometry"},
+                {"key": "vgeom", "label": "Vertical Geometry"},
+            ],
+            "sidebar": {"lsectionDesignOptions": {"bandCurveStyle": "trapezoid", "bandGradientStyle": "stepped"}},
+        }
+    else:
+        payload.update(activeTemplate={"id": "incomplete-inline-template"}, curveStyle="RDSO Sheet (PDF style)")
+
     with TestClient(app) as client:
-        response = client.post("/api/v1/greenfield/composite/generate", json={
-            "versionId": version_id,
-            "generate_complete_profile": False,
-            "generate_sheet_drawings": False,
-            "activeTemplate": {"id": "incomplete-inline-template"},
-            "curveStyle": "RDSO Sheet (PDF style)",
-        })
+        drawings = []
+        if use_saved_editor_styles:
+            preview = client.post("/api/v1/greenfield/composite/preview-dxf", json=payload)
+            assert preview.status_code == 200, preview.text
+            drawings.append(ezdxf.read(io.StringIO(preview.json()["dxfContent"], newline=None)))
+
+        response = client.post("/api/v1/greenfield/composite/generate", json=payload)
         assert response.status_code == 202, response.text
         job = {}
         for _ in range(200):
@@ -364,8 +526,17 @@ def test_greenfield_generate_returns_downloadable_dxf_from_ui_payload(
 
         download = client.get(job["sheets"][0]["dxf_url"])
         assert download.status_code == 200
-        drawing = ezdxf.read(io.StringIO(download.text, newline=None))
-        assert any(arc.dxf.layer == "HGEOM" for arc in drawing.modelspace().query("ARC"))
+        drawings.append(ezdxf.read(io.StringIO(download.text, newline=None)))
+
+    for drawing in drawings:
+        hgeom, vgeom = (list(drawing.modelspace().query(f'*[layer=="{name}"]')) for name in ("HGEOM", "VGEOM"))
+        if use_saved_editor_styles:
+            assert all(entity.dxftype() in ("LINE", "TEXT") for entity in hgeom)
+            assert any(entity.dxftype() == "TEXT" and "CL 340.0" in entity.dxf.text for entity in hgeom)
+            assert any(entity.dxftype() == "TEXT" and "RISE 1 IN" in entity.dxf.text for entity in vgeom)
+            assert any(entity.dxftype() == "LINE" and entity.dxf.start.x == entity.dxf.end.x for entity in vgeom)
+        else:
+            assert sum(entity.dxftype() == "LWPOLYLINE" for entity in hgeom) >= 3
 
 
 def test_generate_blocks_when_engineering_gate_fails(

@@ -38,23 +38,28 @@ class CurveBandStyle(_BandStyle):
     RDSO_PDF = "rdso_pdf"
     FULL_CIRCULAR = "full_circular"
     SLOPED_TRANSITION = "sloped_transition"
+    TRAPEZOID = "trapezoid"
     BLOCK_ENVELOPE = "block_envelope"
+    LEGACY_ARC = "arc"
     MINIMAL_LINE = "minimal_line"
 
     @classmethod
     def _aliases(cls):
         return {
             "rdso": cls.RDSO_TRANSITION,
+            "transition_circular_arc": cls.RDSO_TRANSITION,
             "rdso_transition_circular_arc": cls.RDSO_TRANSITION,
             "rdso_sheet": cls.RDSO_PDF,
             "rdso_pdf_style": cls.RDSO_PDF,
             "rdso_sheet_pdf_style": cls.RDSO_PDF,
             "circular": cls.FULL_CIRCULAR,
+            "circular_only": cls.FULL_CIRCULAR,
             "full_circular_arch": cls.FULL_CIRCULAR,
             "full_circular_arch_tptc1_tptc2": cls.FULL_CIRCULAR,
             "sloped": cls.SLOPED_TRANSITION,
             "sloped_transition_circular": cls.SLOPED_TRANSITION,
             "block": cls.BLOCK_ENVELOPE,
+            "transition_block": cls.BLOCK_ENVELOPE,
             "minimal": cls.MINIMAL_LINE,
         }
 
@@ -71,6 +76,7 @@ class GradientBandStyle(_BandStyle):
         return {
             "rdso": cls.RDSO_SLOPE,
             "rdso_slope_pvi_diamonds": cls.RDSO_SLOPE,
+            "rdso_pvi_diamond": cls.RDSO_SLOPE,
             "rdso_sheet": cls.RDSO_PDF,
             "rdso_pdf_style": cls.RDSO_PDF,
             "rdso_sheet_pdf_style": cls.RDSO_PDF,
@@ -182,6 +188,7 @@ class DataBandItem(BandRenderStyle):
     label: str = Field(..., description="Human-readable title drawn in the left header label column")
     height_mm: float = Field(18.0, alias="heightMm", description="Row height in paper mm (standard 18mm or 24mm)")
     enabled: bool = Field(True, description="Whether this band is actively rendered on the sheet")
+    track_type: Optional[str] = Field(None, alias="trackType")
 
     @field_validator("height_mm")
     @classmethod

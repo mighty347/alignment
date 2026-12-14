@@ -11,7 +11,9 @@ import time
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+from template_models import GeometryBandStyles
 
 
 class BrownfieldScope(str, Enum):
@@ -61,7 +63,7 @@ class TrackKmlInput(BaseModel):
     kml_url: str = Field(..., description="S3/HTTPS/local path to KML/KMZ file")
 
 
-class BrownfieldCompositeGenerateRequest(BaseModel):
+class BrownfieldCompositeGenerateRequest(GeometryBandStyles):
     """Request payload to generate Brownfield Composite Plan & L-Section sheets from DB."""
 
     model_config = ConfigDict(extra="ignore")
@@ -93,9 +95,11 @@ class BrownfieldCompositeGenerateRequest(BaseModel):
     export_pdf: bool = Field(False)
     s3_output_bucket: Optional[str] = Field(None)
     s3_output_prefix: Optional[str] = Field(None)
-    custom_bands: Optional[list[dict[str, Any]]] = Field(None)
-    template_id: Optional[str] = Field(None)
-    template: Optional[Any] = Field(None)
+    custom_bands: Optional[list[dict[str, Any]]] = Field(
+        None, validation_alias=AliasChoices("custom_bands", "customBands"),
+    )
+    template_id: Optional[str] = Field(None, validation_alias=AliasChoices("template_id", "templateId"))
+    template: Optional[Any] = Field(None, validation_alias=AliasChoices("template", "activeTemplate"))
 
 
 class BrownfieldPreviewResponse(BaseModel):

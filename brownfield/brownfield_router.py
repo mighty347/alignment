@@ -201,6 +201,7 @@ def _build_brownfield_session_config(
     drawing_cfg["generate_complete_profile"] = payload.generate_complete_profile
     drawing_cfg["generate_sheet_drawings"] = payload.generate_sheet_drawings
     drawing_cfg["export_pdf"] = payload.export_pdf
+    drawing_cfg.update(payload.model_dump(include={"curve_style", "gradient_style"}, exclude_none=True))
 
     project_cfg["name"] = pm.project_name
     project_cfg["mode"] = "brownfield"
@@ -217,6 +218,7 @@ def _build_brownfield_session_config(
     )
     if active_bands:
         cfg["custom_bands"] = active_bands
+        cfg["custom_bands_explicit"] = bool(payload.custom_bands)
 
     return cfg
 

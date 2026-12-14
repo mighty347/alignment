@@ -26,6 +26,7 @@ import pandas as pd
 import yaml
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 
 from .greenfield_models import (
     GreenfieldCompositeGenerateRequest,
@@ -45,6 +46,7 @@ from modules.greenfield_db_repository import (
     VersionNotFoundError,
     _validate_uuid,
 )
+from template_models import DataBandItem, LSectionSheetTemplate
 from utils.logger import get_logger
 from utils.s3_storage import S3StorageManager
 
@@ -88,6 +90,16 @@ def _create_composite_drawer(cfg: dict[str, Any], template: Optional[Any] = None
 # ---------------------------------------------------------------------------
 # Pure Helpers: URL Formatting, Datum Math, Staging & Config Construction
 # ---------------------------------------------------------------------------
+
+def _parse_inline_template(raw_template: Any) -> Optional[LSectionSheetTemplate]:
+    if not raw_template:
+        return None
+    try:
+        return LSectionSheetTemplate.model_validate(raw_template)
+    except ValidationError:
+        logger.warning("Invalid inline Greenfield sheet template. Using the saved or default layout.")
+        return None
+
 
 def _get_server_ip() -> str:
     try:
@@ -366,8 +378,9 @@ def _build_greenfield_session_config(
         else drawing_cfg.get("max_lsection_length_m", 5000.0)
     )
     drawing_cfg["generate_complete_profile"] = payload.generate_complete_profile
-    drawing_cfg["generate_sheet_drawings"] = payload.generate_sheet_drawings
+    drawing_cfg["generate_sheet_drawings"] = payload.generate_sheet_drawings or not payload.generate_complete_profile
     drawing_cfg["export_pdf"] = payload.export_pdf
+    drawing_cfg.update(payload.model_dump(include={"curve_style", "gradient_style"}, exclude_none=True))
 
     project_cfg["name"] = pm.project_name
     project_cfg["railway_zone"] = pm.railway_zone or "Indian Railways"
@@ -381,6 +394,7 @@ def _build_greenfield_session_config(
             "bands"
         ] = active_bands
         cfg["custom_bands"] = active_bands
+        cfg["custom_bands_explicit"] = bool(payload.custom_bands)
 
     return cfg
 
@@ -451,11 +465,14 @@ def _collect_sheet_records(
     db_records: list[SheetWriteRecord] = []
     sheet_items: list[GreenfieldSheetItem] = []
 
-    for idx, entry in enumerate(raw_sheets, start=1):
-        dxf_path = Path(entry["dxf_path"])
-        if not dxf_path.exists():
-            continue
+    sheets = [(entry, Path(entry["dxf_path"])) for entry in raw_sheets]
+    if not sheets:
+        raise RuntimeError("DXF generation returned no sheets.")
+    for _, dxf_path in sheets:
+        if not dxf_path.is_file() or dxf_path.stat().st_size == 0:
+            raise RuntimeError(f"DXF generation did not write a file for {dxf_path.name}.")
 
+    for idx, (entry, dxf_path) in enumerate(sheets, start=1):
         s_ch = float(entry.get("start_ch", bundle.project_meta.start_chainage_m))
         e_ch = float(entry.get("end_ch", max(bundle.project_meta.end_chainage_m, s_ch + 1.0)))
         if e_ch <= s_ch:
@@ -569,14 +586,7 @@ def _execute_greenfield_composite_job(
         )
 
         # Resolve dynamic L-Section sheet layout template
-        active_template = payload.template
-        if active_template and isinstance(active_template, dict):
-            try:
-                from template_models import LSectionSheetTemplate
-                active_template = LSectionSheetTemplate.model_validate(active_template)
-            except Exception as t_err:
-                logger.warning("Could not model_validate payload.template: %s", t_err)
-
+        active_template = _parse_inline_template(payload.template)
         if not active_template:
             tpl_id = payload.template_id
             try:
@@ -606,7 +616,6 @@ def _execute_greenfield_composite_job(
                             )
                         row = cur.fetchone()
                         if row:
-                            from template_models import LSectionSheetTemplate
                             active_template = LSectionSheetTemplate(
                                 id=row[0],
                                 name=row[1],
@@ -632,7 +641,7 @@ def _execute_greenfield_composite_job(
             user_bands = bundle.version_meta.band_headers
 
         if user_bands and active_template:
-            from template_models import DataBandItem
+            saved_styles = {band.key: band.render_style for band in active_template.data_bands}
             new_bands: list[DataBandItem] = []
             for b in user_bands:
                 if isinstance(b, dict):
@@ -640,7 +649,12 @@ def _execute_greenfield_composite_job(
                     b_lbl = b.get("label") or b.get("title") or b_key
                     b_h = float(b.get("heightMm") or b.get("height_mm") or 18.0)
                     b_en = bool(b.get("enabled", True))
-                    new_bands.append(DataBandItem(key=b_key, label=b_lbl, heightMm=b_h, enabled=b_en))
+                    band = DataBandItem.model_validate({
+                        **b, "key": b_key, "label": b_lbl, "heightMm": b_h, "enabled": b_en,
+                    })
+                    if band.render_style is None:
+                        band.render_style = saved_styles.get(b_key)
+                    new_bands.append(band)
                 elif isinstance(b, str):
                     new_bands.append(DataBandItem(key=b.lower().replace(" ", "_"), label=b, heightMm=18.0, enabled=True))
             if new_bands:
@@ -784,11 +798,8 @@ async def preview_greenfield_composite_dxf(
         session_cfg["drawing"]["export_pdf"] = False
         session_cfg["drawing"]["preview_skip_sidebar"] = True
 
-        active_template = payload.template
-        if active_template and isinstance(active_template, dict):
-            from template_models import LSectionSheetTemplate
-            active_template = LSectionSheetTemplate.model_validate(active_template)
-        elif payload.template_id:
+        active_template = _parse_inline_template(payload.template)
+        if active_template is None and payload.template_id:
             with repo._get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -801,7 +812,6 @@ async def preview_greenfield_composite_dxf(
                     )
                     row = cur.fetchone()
                     if row:
-                        from template_models import LSectionSheetTemplate
                         active_template = LSectionSheetTemplate(
                             id=row[0], name=row[1], corridorType=row[2], paper=row[3],
                             sheetWidthMm=float(row[4]), sheetHeightMm=float(row[5]),

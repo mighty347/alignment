@@ -47,6 +47,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from modules.lsection_drawer import LSectionDrawer
+from template_models import GeometryBandStyles
 from utils.logger import get_logger
 
 logger = get_logger("LSectionKafkaService")
@@ -467,6 +468,7 @@ class LSectionKafkaService:
                 payload.get("customBands")
                 or payload.get("custom_bands")
             )
+            band_styles = GeometryBandStyles.model_validate(payload).model_dump(exclude_none=True)
 
             line_type = str(payload.get("lineType") or payload.get("line_type") or "").strip().upper()
             if not line_type:
@@ -493,6 +495,7 @@ class LSectionKafkaService:
                     s3_output_bucket=self.s3_bucket,
                     generate_sheet_drawings=True,
                     export_pdf=False,
+                    **band_styles,
                 )
                 logger.info("Running Brownfield Composite engine (%s) for Job %s...", line_type, job_id)
                 sheet_items = _execute_brownfield_composite_job(bf_req, job_id, request=None)
@@ -508,6 +511,7 @@ class LSectionKafkaService:
                     s3_output_bucket=self.s3_bucket,
                     generate_sheet_drawings=True,
                     export_pdf=False,
+                    **band_styles,
                 )
                 logger.info("Running Greenfield Composite Plan & Profile engine for Job %s...", job_id)
                 sheet_items = _execute_greenfield_composite_job(req, job_id, request=None)

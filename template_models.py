@@ -10,8 +10,99 @@ Supports 4 dynamic layout compartments:
 from __future__ import annotations
 
 import math
+import re
+from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo,
+    ValidatorFunctionWrapHandler, field_validator, model_validator,
+)
+
+from utils.logger import get_logger
+
+
+logger = get_logger(__name__)
+
+
+class _BandStyle(str, Enum):
+    @classmethod
+    def _missing_(cls, value: object):
+        if isinstance(value, str):
+            key = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
+            return cls._value2member_map_.get(key) or cls._aliases().get(key)
+        return None
+
+
+class CurveBandStyle(_BandStyle):
+    RDSO_TRANSITION = "rdso_transition"
+    RDSO_PDF = "rdso_pdf"
+    FULL_CIRCULAR = "full_circular"
+    SLOPED_TRANSITION = "sloped_transition"
+    BLOCK_ENVELOPE = "block_envelope"
+    MINIMAL_LINE = "minimal_line"
+
+    @classmethod
+    def _aliases(cls):
+        return {
+            "rdso": cls.RDSO_TRANSITION,
+            "rdso_transition_circular_arc": cls.RDSO_TRANSITION,
+            "rdso_sheet": cls.RDSO_PDF,
+            "rdso_pdf_style": cls.RDSO_PDF,
+            "rdso_sheet_pdf_style": cls.RDSO_PDF,
+            "circular": cls.FULL_CIRCULAR,
+            "full_circular_arch": cls.FULL_CIRCULAR,
+            "full_circular_arch_tptc1_tptc2": cls.FULL_CIRCULAR,
+            "sloped": cls.SLOPED_TRANSITION,
+            "sloped_transition_circular": cls.SLOPED_TRANSITION,
+            "block": cls.BLOCK_ENVELOPE,
+            "minimal": cls.MINIMAL_LINE,
+        }
+
+
+class GradientBandStyle(_BandStyle):
+    RDSO_SLOPE = "rdso_slope"
+    RDSO_PDF = "rdso_pdf"
+    DIAGONAL = "diagonal"
+    STEPPED = "stepped"
+    FLAT_LABEL = "flat_label"
+
+    @classmethod
+    def _aliases(cls):
+        return {
+            "rdso": cls.RDSO_SLOPE,
+            "rdso_slope_pvi_diamonds": cls.RDSO_SLOPE,
+            "rdso_sheet": cls.RDSO_PDF,
+            "rdso_pdf_style": cls.RDSO_PDF,
+            "rdso_sheet_pdf_style": cls.RDSO_PDF,
+            "diagonal_slope_simple": cls.DIAGONAL,
+            "flat": cls.FLAT_LABEL,
+        }
+
+
+class GeometryBandStyles(BaseModel):
+    """Optional display styles for the horizontal and vertical geometry bands."""
+
+    curve_style: Optional[CurveBandStyle] = Field(
+        None, alias="curveStyle",
+        validation_alias=AliasChoices("curveStyle", "curve_style", "curveDiagramStyle"),
+    )
+    gradient_style: Optional[GradientBandStyle] = Field(
+        None, alias="gradientStyle",
+        validation_alias=AliasChoices("gradientStyle", "gradient_style", "gradientDiagramStyle"),
+    )
+
+    @field_validator("curve_style", "gradient_style", mode="wrap")
+    @classmethod
+    def validate_optional_style(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo,
+    ) -> Optional[CurveBandStyle | GradientBandStyle]:
+        if isinstance(value, str) and not value.strip():
+            return None
+        try:
+            return handler(value)
+        except ValidationError:
+            logger.warning("Ignoring unsupported DXF %s", info.field_name)
+            return None
 
 
 class PlanViewportConfig(BaseModel):
@@ -35,7 +126,7 @@ class PlanViewportConfig(BaseModel):
         return float(v)
 
 
-class ProfileViewportConfig(BaseModel):
+class ProfileViewportConfig(GeometryBandStyles):
     """Configuration for Bottom Region: Elevation Profile Viewport."""
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -62,7 +153,22 @@ class ProfileViewportConfig(BaseModel):
         return self.h_scale / self.v_scale
 
 
-class DataBandItem(BaseModel):
+class BandRenderStyle(BaseModel):
+    render_style: Optional[str] = Field(
+        None, alias="renderStyle",
+        validation_alias=AliasChoices(
+            "renderStyle", "render_style", "curveStyle", "curve_style", "curveDiagramStyle",
+            "gradientStyle", "gradient_style", "gradientDiagramStyle", "style",
+        ),
+    )
+
+    @field_validator("render_style", mode="before")
+    @classmethod
+    def read_style_name(cls, value: object) -> Optional[str]:
+        return (value.strip() or None) if isinstance(value, str) else None
+
+
+class DataBandItem(BandRenderStyle):
     """Single strip in the ordered L-Section Profile Data Bands."""
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
@@ -122,7 +228,7 @@ class SidebarConfig(BaseModel):
     title_block: SidebarTitleBlock = Field(default_factory=SidebarTitleBlock, alias="titleBlock")
 
 
-class LSectionSheetTemplate(BaseModel):
+class LSectionSheetTemplate(GeometryBandStyles):
     """Complete Model for RDSO L-Section Sheet Template.
     Enforces multi-tenancy attributes and the 4 dynamic layout compartments.
     """

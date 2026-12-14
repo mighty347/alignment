@@ -11,7 +11,9 @@ import time
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+from template_models import GeometryBandStyles
 
 
 class TrackType(str, Enum):
@@ -26,7 +28,7 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
-class GreenfieldCompositeGenerateRequest(BaseModel):
+class GreenfieldCompositeGenerateRequest(GeometryBandStyles):
     """Request payload to generate Greenfield Composite Plan & L-Section sheets from DB."""
 
     model_config = ConfigDict(
@@ -43,7 +45,10 @@ class GreenfieldCompositeGenerateRequest(BaseModel):
         },
     )
 
-    version_id: str = Field(..., description="UUID of lsection_versions row to generate")
+    version_id: str = Field(
+        ..., validation_alias=AliasChoices("version_id", "versionId", "siteVersionId"),
+        description="UUID of lsection_versions row to generate",
+    )
     user_id: Optional[str] = Field(None, description="Optional UUID of requesting user for audit columns")
     output_prefix: Optional[str] = Field(None, description="Optional filename prefix for generated DXF/PDF sheets")
     track_type: Optional[TrackType] = Field(None, description="Optional override: single or double track")
@@ -56,10 +61,17 @@ class GreenfieldCompositeGenerateRequest(BaseModel):
     s3_output_bucket: Optional[str] = Field(None, description="Optional S3 bucket for uploading generated DXF/PDFs")
     s3_output_prefix: Optional[str] = Field(None, description="Optional S3 key prefix for uploaded sheets")
     custom_bands: Optional[list[dict[str, Any]]] = Field(
-        None, description="Optional UIBandItem[] override; defaults to lsection_versions.bandHeaders"
+        None, validation_alias=AliasChoices("custom_bands", "customBands"),
+        description="Optional UIBandItem[] override; defaults to lsection_versions.bandHeaders"
     )
-    template_id: Optional[str] = Field(None, description="Optional ID of lsection_sheet_templates row")
-    template: Optional[Any] = Field(None, description="Optional parsed LSectionSheetTemplate or dict")
+    template_id: Optional[str] = Field(
+        None, validation_alias=AliasChoices("template_id", "templateId"),
+        description="Optional ID of lsection_sheet_templates row",
+    )
+    template: Optional[Any] = Field(
+        None, validation_alias=AliasChoices("template", "activeTemplate"),
+        description="Optional parsed LSectionSheetTemplate or dict",
+    )
 
 
 class GreenfieldPreviewResponse(BaseModel):

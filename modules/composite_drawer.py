@@ -439,6 +439,12 @@ class CompositeDrawer:
             splits.append(split_point)
             curr_start = split_point
 
+        if splits[-1] < total_length_m:
+            if len(splits) == 1:
+                splits.append(total_length_m)
+            else:
+                splits[-1] = total_length_m
+
         ranges: list[tuple[float, float]] = []
         for i in range(len(splits) - 1):
             ranges.append((splits[i], splits[i + 1]))
@@ -753,6 +759,7 @@ class CompositeDrawer:
             sheet_pdf_paths: list[Path] = []
             # ── 1. Complete Continuous Composite Drawing (Full Length DXF) ───
             complete_dxf_path = self.comp_dir / f"{output_prefix}.dxf"
+            saved_complete_dxf: Optional[Path] = None
             should_gen_complete = self.generate_complete_profile or (self.max_sheet_length_m <= 0.0)
 
             if should_gen_complete:
@@ -768,6 +775,7 @@ class CompositeDrawer:
                     dxf_sheet_path=complete_dxf_path,
                 )
                 sheets_meta.append(complete_meta)
+                saved_complete_dxf = Path(complete_meta["dxf_path"])
                 if complete_meta.get("pdf_path"):
                     sheet_pdf_paths.append(Path(complete_meta["pdf_path"]))
                 self.logger.info("Saved Complete Composite DXF: %s", complete_meta["dxf_path"])
@@ -795,12 +803,13 @@ class CompositeDrawer:
                     sheets_meta.append(sheet_meta)
                     self.logger.info("Saved Composite DXF sheet %d/%d: %s", i + 1, num_sheets, sheet_meta["dxf_path"])
 
-            dxf_paths = sheet_dxf_paths if sheet_dxf_paths else [complete_dxf_path]
-            primary_dxf = sheet_dxf_paths[0] if sheet_dxf_paths else complete_dxf_path
+            dxf_paths = sheet_dxf_paths or ([saved_complete_dxf] if saved_complete_dxf is not None else [])
+            if not dxf_paths:
+                raise CompositeDrawerError("No DXF sheets were written for this alignment.")
             primary_pdf = sheet_pdf_paths[0] if sheet_pdf_paths else None
 
             return CompositeResult(
-                dxf_path=primary_dxf,
+                dxf_path=dxf_paths[0],
                 dxf_paths=dxf_paths,
                 pdf_path=primary_pdf,
                 pdf_paths=sheet_pdf_paths,
@@ -808,7 +817,7 @@ class CompositeDrawer:
                     "num_sheets": len(dxf_paths),
                     "total_length_m": total_length_m,
                     "sheets": sheets_meta,
-                    "complete_dxf_path": str(complete_dxf_path) if should_gen_complete else None,
+                    "complete_dxf_path": str(saved_complete_dxf) if saved_complete_dxf is not None else None,
                     "pdf_paths": [str(p) for p in sheet_pdf_paths],
                 },
             )

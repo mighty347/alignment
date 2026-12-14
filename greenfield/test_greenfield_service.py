@@ -4,6 +4,7 @@ Runs completely independently of plan_profile_generator/ with zero live DB or S3
 """
 from __future__ import annotations
 
+import io
 import sys
 import time
 import uuid
@@ -11,8 +12,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import ezdxf
+import numpy as np
 import pandas as pd
 import pytest
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
 _ALIGN_ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +26,7 @@ if str(_ALIGN_ROOT) not in sys.path:
 
 import main as gf_main
 from greenfield import greenfield_router as gf_router
+from modules.esp_drawer import ESPDrawer
 from modules.greenfield_db_repository import (
     GreenfieldDBBundle,
     GreenfieldProjectMeta,
@@ -28,6 +34,56 @@ from modules.greenfield_db_repository import (
     SheetWriteRecord,
     VersionNotFoundError,
 )
+from template_models import GeometryBandStyles, LSectionSheetTemplate
+
+
+def test_unrecognized_optional_dxf_styles_fall_back() -> None:
+    styles = GeometryBandStyles.model_validate({"curveStyle": "", "gradientStyle": "unknown-style"})
+    assert styles.model_dump(exclude_none=True) == {}
+
+    template = LSectionSheetTemplate.model_validate({
+        "id": "test-template", "name": "Test Template", "curveStyle": "unknown-style",
+        "profileViewport": {"curveStyle": "unknown-style", "gradientStyle": "RDSO Sheet (PDF style)"},
+    })
+    assert template.curve_style is None
+    assert template.profile_viewport.curve_style is None
+    assert template.profile_viewport.gradient_style == "rdso_pdf"
+
+
+@pytest.mark.parametrize(
+    ("viewport_styles", "expected_styles"),
+    [
+        ({"curveStyle": "rdso_pdf", "gradientStyle": "rdso_pdf"}, ["rdso_pdf", "rdso_pdf", "rdso_pdf"]),
+        ({}, ["rdso_transition", "stepped", "rdso_slope"]),
+    ],
+)
+def test_greenfield_dxf_resolves_styles_for_each_band(
+    viewport_styles: dict[str, str], expected_styles: list[str],
+) -> None:
+    template = LSectionSheetTemplate.model_validate({
+        "id": "test-template",
+        "name": "Test Template",
+        "profileViewport": viewport_styles,
+        "dataBands": [
+            {"key": "horizontal_geometry", "label": "Horizontal geometry", "renderStyle": "rdso"},
+            {"key": "proposed_gradient", "label": "Proposed gradient", "renderStyle": "rdso"},
+            {"key": "existing_gradient", "label": "Existing gradient", "renderStyle": "rdso"},
+        ],
+    })
+    drawer = ESPDrawer({
+        "custom_bands_explicit": True,
+        "custom_bands": [
+            {"id": "horizontal_geometry", "title": "Horizontal geometry", "renderStyle": "rdso"},
+            {"id": "Proposed-Gradient", "title": "Proposed gradient", "renderStyle": "stepped"},
+            {"id": "existing_gradient", "title": "Existing gradient", "renderStyle": "rdso"},
+        ],
+    }, template=template)
+    levels = np.array([100.0, 101.0])
+    bands = drawer.resolve_active_bands(
+        np.array([0.0, 20.0]), levels, levels,
+        ip_df=pd.DataFrame({"chainage_m": [10.0]}),
+    )
+    assert [band["render_style"] for band in bands] == expected_styles
 
 
 def _build_bundle(
@@ -262,6 +318,54 @@ def test_generate_and_poll_standalone_service(
     assert status_data["sheets"][0]["dxf_url"].startswith("s3://esp-out/gf/run/")
     assert len(saved_records) == 1
     assert list((tmp_path / "outputs").glob("gf_composite_*")) == []
+
+
+def test_greenfield_generate_returns_downloadable_dxf_from_ui_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    version_id = str(uuid.uuid4())
+    bundle = _build_bundle(version_id)
+    bundle.version_meta.alignment_kml_url = None
+
+    class _FakeRepo:
+        def load_version_bundle(self, version_id: str) -> GreenfieldDBBundle:
+            return bundle
+
+        def save_generated_sheets(self, **kwargs: Any) -> list[str]:
+            return [str(uuid.uuid4()) for _ in kwargs["sheets"]]
+
+    outputs_dir = tmp_path / "outputs"
+    outputs_dir.mkdir()
+    monkeypatch.setattr(gf_router, "OUTPUTS_DIR", outputs_dir)
+    monkeypatch.setattr(gf_router, "TEMP_UPLOADS_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(gf_router, "BASE_CONFIG", {**gf_router.BASE_CONFIG, "s3": {}})
+    monkeypatch.setattr(gf_router, "_create_repository", lambda cfg: _FakeRepo())
+
+    app = FastAPI()
+    app.include_router(gf_router.router)
+    app.mount("/outputs", StaticFiles(directory=outputs_dir))
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/greenfield/composite/generate", json={
+            "versionId": version_id,
+            "generate_complete_profile": False,
+            "generate_sheet_drawings": False,
+            "activeTemplate": {"id": "incomplete-inline-template"},
+            "curveStyle": "RDSO Sheet (PDF style)",
+        })
+        assert response.status_code == 202, response.text
+        job = {}
+        for _ in range(200):
+            job = client.get(response.json()["status_url"]).json()
+            if job["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert job["status"] == "completed", job.get("error")
+
+        download = client.get(job["sheets"][0]["dxf_url"])
+        assert download.status_code == 200
+        drawing = ezdxf.read(io.StringIO(download.text, newline=None))
+        assert any(arc.dxf.layer == "HGEOM" for arc in drawing.modelspace().query("ARC"))
 
 
 def test_generate_blocks_when_engineering_gate_fails(

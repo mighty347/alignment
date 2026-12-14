@@ -133,9 +133,6 @@ class Earthwork:
         candidates = [
             excel_path,
             paths_cfg.get("row_excel_path"),
-            "D:/ESP-Backup/Row_Excel.xlsx",
-            "Row_Excel.xlsx",
-            "data/Row_Excel.xlsx",
         ]
 
         target_p: Path | None = None

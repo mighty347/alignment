@@ -388,11 +388,12 @@ class CompositeDrawer:
         self,
         total_length_m: float,
         ip_df: Optional[pd.DataFrame] = None,
+        start_chainage_m: float = 0.0,
     ) -> list[tuple[float, float]]:
         """Compute sheet chainage ranges ensuring NO curve is split across two sheets."""
         max_len = self.max_sheet_length_m
-        if max_len <= 0.0 or total_length_m <= max_len:
-            return [(0.0, total_length_m)]
+        if max_len <= 0.0 or (total_length_m - start_chainage_m) <= max_len:
+            return [(start_chainage_m, total_length_m)]
 
         chainage_step = float(self.config.get("alignment", {}).get("chainage_interval_m", 40.0))
 
@@ -404,13 +405,13 @@ class CompositeDrawer:
                 if tptc <= 0.0 and "chainage_m" in r and "tangent_length_m" in r:
                     ch = float(r["chainage_m"])
                     tl = float(r["tangent_length_m"])
-                    tptc = max(0.0, ch - tl)
+                    tptc = max(start_chainage_m, ch - tl)
                     ctpt = ch + tl
-                if ctpt > tptc and ctpt > 0:
+                if ctpt > tptc and ctpt > start_chainage_m:
                     curve_intervals.append((tptc, ctpt, int(r.get("ip_index", idx + 1))))
 
-        splits: list[float] = [0.0]
-        curr_start = 0.0
+        splits: list[float] = [start_chainage_m]
+        curr_start = start_chainage_m
         while curr_start < total_length_m - 200.0:
             cand_end = curr_start + max_len
             if cand_end >= total_length_m - 200.0:
@@ -482,7 +483,12 @@ class CompositeDrawer:
                 raise CompositeDrawerError("Cannot generate Composite Plan: Profile DataFrame is missing or empty.")
 
             ch_all = profile_df["chainage_m"].values
-            total_length_m = float(ch_all[-1]) if len(ch_all) > 0 else 0.0
+            base_start_ch = (
+                float(ch_all[0])
+                if len(ch_all) > 0
+                else float(self.config.get("alignment", {}).get("start_chainage", 0.0))
+            )
+            total_length_m = float(ch_all[-1]) if len(ch_all) > 0 else base_start_ch
 
             dxf_paths: list[Path] = []
             sheets_meta: list[dict[str, Any]] = []
@@ -494,8 +500,8 @@ class CompositeDrawer:
                     sheet_prof_df = profile_df.copy()
 
                 ch_c = sheet_prof_df["chainage_m"].values
-                egl_c = sheet_prof_df["elevation_m"].fillna(0).values if "elevation_m" in sheet_prof_df.columns else np.zeros(len(ch_c))
-                fl_c = sheet_prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in sheet_prof_df.columns else egl_c.copy()
+                egl_c = pd.to_numeric(sheet_prof_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in sheet_prof_df.columns else np.full(len(ch_c), np.nan)
+                fl_c = sheet_prof_df["formation_level_m"].fillna(0).values if "formation_level_m" in sheet_prof_df.columns else np.nan_to_num(egl_c, nan=0.0)
 
                 vip_c = pd.DataFrame()
                 if valign_res is not None and hasattr(valign_res, "vip_dataframe") and valign_res.vip_dataframe is not None:
@@ -543,7 +549,33 @@ class CompositeDrawer:
                     data_band_h = sum(float(b.get("height_mm", row_height)) for b in resolved_bands)
                     data_origin_y = margin_bot + data_band_h
                     profile_origin_y = data_origin_y
-                    profile_top_y = profile_origin_y + pv.h
+
+                    # Compute sheet-wide min/max elevations across EGL, PFL, and brownfield profiles
+                    all_sheet_elevs: list[float] = [
+                        float(e) for e in egl_c if not np.isnan(e) and e != 0.0
+                    ] + [
+                        float(f) for f in fl_c if not np.isnan(f) and f != 0.0
+                    ]
+                    if sheet_prof_df is not None and not sheet_prof_df.empty:
+                        for col_n in (
+                            "existing_rail_level_m", "existing_formation_level_m",
+                            "proposed_rail_level_m", "erl_dn_m", "prl_4th_m", "pfl_4th_m",
+                        ):
+                            if col_n in sheet_prof_df.columns:
+                                vals = pd.to_numeric(sheet_prof_df[col_n], errors="coerce").dropna()
+                                all_sheet_elevs.extend(float(v) for v in vals if v != 0.0)
+
+                    lowest_elev = float(min(all_sheet_elevs)) if all_sheet_elevs else 0.0
+                    highest_elev = float(max(all_sheet_elevs)) if all_sheet_elevs else lowest_elev
+                    datum_elev = self.template.calculate_datum_elevation(lowest_elev)
+                    profile_max_h_cfg = float(self.config.get("drawing", {}).get("profile_max_height_m", 15.0))
+                    grid_top_elev = max(
+                        datum_elev + profile_max_h_cfg,
+                        math.ceil((highest_elev + 2.0) / 5.0) * 5.0 if all_sheet_elevs else datum_elev + profile_max_h_cfg,
+                    )
+                    y_scale_mm_per_m = 1000.0 / self.v_scale if self.v_scale > 0 else 2.0
+                    required_prof_h = (grid_top_elev - datum_elev) * y_scale_mm_per_m
+                    profile_top_y = max(profile_origin_y + pv.h, profile_origin_y + required_prof_h)
 
                     plan_bot_y = profile_top_y + margin_mid
                     plan_top_y = sheet_height - margin_top
@@ -590,13 +622,15 @@ class CompositeDrawer:
                     dxfattribs={"layer": "BORDER", "color": self.COL_RED, "lineweight": 50},
                 )
 
-                # Datum Calculation
-                valid_egl = [e for e in egl_c if e != 0.0]
-                start_egl = float(valid_egl[0]) if valid_egl else 0.0
-                if self.template:
-                    datum_elev = self.template.calculate_datum_elevation(start_egl)
-                else:
-                    datum_elev = math.floor((start_egl - 20.0) / 5.0) * 5.0
+                # Datum Calculation (must use minimum elevation on sheet so profile never drops into data bands)
+                if not self.template:
+                    all_sheet_elevs_fb: list[float] = [
+                        float(e) for e in egl_c if not np.isnan(e) and e != 0.0
+                    ] + [
+                        float(f) for f in fl_c if not np.isnan(f) and f != 0.0
+                    ]
+                    lowest_egl_fb = float(min(all_sheet_elevs_fb)) if all_sheet_elevs_fb else 0.0
+                    datum_elev = math.floor((lowest_egl_fb - 10.0) / 5.0) * 5.0
 
                 # ── 1. Render Bottom L-Section Profile & 10 Data Bands via LSectionDrawer ──
                 self.lsection_drawer.draw_profile_and_bands_onto_composite_sheet(
@@ -656,7 +690,7 @@ class CompositeDrawer:
                 )
 
                 # ── 2. Render Top 2D Plan View with Multi-Layer Geometry via PlanDrawer ──
-                self.plan_drawer.draw_plan_onto_composite_sheet(
+                plan_transform = self.plan_drawer.draw_plan_onto_composite_sheet(
                     msp=msp,
                     reconstructed_line=reconstructed_line,
                     ip_df=ip_c,
@@ -676,6 +710,8 @@ class CompositeDrawer:
                     valign_res=valign_res,
                     topo_res=topo_res,
                     epsg_code=align_epsg,
+                    align_res=align_res,
+                    align_start_ch=base_start_ch,
                 )
 
                 # ── 2b. Render Brownfield Multi-Track Plan & Profile Overlays ──
@@ -698,6 +734,7 @@ class CompositeDrawer:
                         plan_origin_y=plan_origin_y,
                         plan_bot_y=plan_bot_y,
                         plan_top_y=plan_top_y,
+                        plan_transform=plan_transform,
                     )
 
                 # ── 3. Render Standard 153mm Right Sidebar Panel ──
@@ -764,11 +801,12 @@ class CompositeDrawer:
 
             if should_gen_complete:
                 self.logger.info(
-                    "Generating complete continuous Composite Plan & Profile (0.0 m to %.1f m)...",
-                    total_length_m
+                    "Generating complete continuous Composite Plan & Profile (%.1f m to %.1f m)...",
+                    base_start_ch,
+                    total_length_m,
                 )
                 complete_meta = _render_composite_chunk(
-                    start_ch=0.0,
+                    start_ch=base_start_ch,
                     end_ch=total_length_m,
                     sheet_index=1,
                     total_sheets=1,
@@ -784,7 +822,9 @@ class CompositeDrawer:
             should_gen_sheets = self.generate_sheet_drawings and (self.max_sheet_length_m > 0.0)
             if should_gen_sheets:
                 ip_df = getattr(hgeom_res, "ip_dataframe", None) if hgeom_res is not None else None
-                sheet_ranges = self._compute_smart_sheet_splits(total_length_m, ip_df=ip_df)
+                sheet_ranges = self._compute_smart_sheet_splits(
+                    total_length_m, ip_df=ip_df, start_chainage_m=base_start_ch
+                )
                 num_sheets = len(sheet_ranges)
                 for i, (start_ch, end_ch) in enumerate(sheet_ranges):
                     sheet_name = f"{output_prefix}_sheet{i+1}_km{start_ch/1000.0:.1f}-{end_ch/1000.0:.1f}"
@@ -1075,8 +1115,12 @@ class CompositeDrawer:
         from modules.alignment_validator import AlignmentValidator
 
         paths_cfg = self.config.get("paths", {})
-        kml_p = Path(paths_cfg.get("kml_path", r"D:\ESP\OP_2_update.kml"))
-        dem_p = Path(paths_cfg.get("dem_path", r"C:\Users\Parshant\Downloads\Kanthi_DTM_0.5M.tif"))
+        kml_p_str = paths_cfg.get("kml_path")
+        if not kml_p_str:
+            raise ValueError("Missing required 'paths.kml_path' in configuration.")
+        kml_p = Path(kml_p_str)
+        dem_p_str = paths_cfg.get("dem_path")
+        dem_p = Path(dem_p_str) if dem_p_str else Path("")
         survey_p_str = paths_cfg.get("survey_csv_path", paths_cfg.get("survey_levels_path"))
         survey_p = Path(survey_p_str) if survey_p_str else None
         lsec_p_str = paths_cfg.get("lsection_excel_path")
@@ -1277,6 +1321,7 @@ class CompositeDrawer:
         plan_origin_y: float,
         plan_bot_y: float,
         plan_top_y: float,
+        plan_transform: Optional[Any] = None,
     ) -> None:
         """Render multi-track Brownfield Plan lines and 4th-line / dual-existing profile curves."""
         bf_cfg = self.config.get("brownfield", {})
@@ -1327,22 +1372,33 @@ class CompositeDrawer:
         # 2. Plan View multi-track overlays (Existing UP/DN + Proposed 4th line)
         if brownfield_tracks is None:
             return
-        ref_line = getattr(align_res, "alignment_line", None) or getattr(align_res, "line_utm", None)
-        if ref_line is None or ref_line.length <= 0.0:
-            return
 
-        p0 = ref_line.interpolate(max(0.0, float(start_ch)))
-        p1 = ref_line.interpolate(min(ref_line.length, float(end_ch)))
-        theta = math.atan2(p1.y - p0.y, p1.x - p0.x)
-        cos_t, sin_t = math.cos(-theta), math.sin(-theta)
-        plan_scale = float(self.config.get("drawing", {}).get("plan_scale", self.h_scale))
-        scale_mm = 1000.0 / plan_scale if plan_scale > 0 else 0.2
+        from modules.corridor_mode_config import PlanRenderingPolicy
+        from shapely.geometry import LineString as ShapelyLineString, box as shapely_box
 
-        def _to_paper(gx: float, gy: float) -> tuple[float, float]:
-            dx, dy = gx - p0.x, gy - p0.y
-            rx = dx * cos_t - dy * sin_t
-            ry = dx * sin_t + dy * cos_t
-            return origin_x + rx * scale_mm, plan_origin_y + ry * scale_mm
+        render_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+
+        if plan_transform is not None:
+            _to_paper = plan_transform
+        else:
+            ref_line = getattr(align_res, "alignment_line", None) or getattr(align_res, "line_utm", None)
+            if ref_line is None or ref_line.length <= 0.0:
+                return
+
+            p0 = ref_line.interpolate(max(0.0, float(start_ch)))
+            p1 = ref_line.interpolate(min(ref_line.length, float(end_ch)))
+            theta = math.atan2(p1.y - p0.y, p1.x - p0.x)
+            cos_t, sin_t = math.cos(-theta), math.sin(-theta)
+            plan_scale = float(self.config.get("drawing", {}).get("plan_scale", self.h_scale))
+            scale_mm = 1000.0 / plan_scale if plan_scale > 0 else 0.2
+
+            def _to_paper(gx: float, gy: float) -> tuple[float, float]:
+                dx, dy = gx - p0.x, gy - p0.y
+                rx = dx * cos_t - dy * sin_t
+                ry = dx * sin_t + dy * cos_t
+                return origin_x + rx * scale_mm, plan_origin_y + ry * scale_mm
+
+        clip_box = shapely_box(origin_x + 1.0, plan_bot_y + 1.0, origin_x + draw_len_mm - 1.0, plan_top_y - 1.0)
 
         extra_tracks = list(getattr(brownfield_tracks, "existing_tracks", [])) + list(
             getattr(brownfield_tracks, "proposed_tracks", [])[1:]
@@ -1350,7 +1406,7 @@ class CompositeDrawer:
         for track in extra_tracks:
             t_line = getattr(track.alignment, "alignment_line", None) or getattr(track.alignment, "line_utm", None)
             if t_line is not None and t_line.length > 0.0:
-                step_m = 25.0
+                step_m = max(1.0, render_policy.overlay_sample_step_m)
                 dists = list(np.arange(0.0, t_line.length, step_m)) + [t_line.length]
                 coords = [(t_line.interpolate(float(d)).x, t_line.interpolate(float(d)).y) for d in dists]
             else:
@@ -1358,31 +1414,41 @@ class CompositeDrawer:
             if len(coords) < 2:
                 continue
             paper_pts = [_to_paper(float(pt[0]), float(pt[1])) for pt in coords]
-            clipped = [
-                (px, py)
-                for px, py in paper_pts
-                if (origin_x - 5.0) <= px <= (origin_x + draw_len_mm + 5.0)
-                and (plan_bot_y + 1.0) <= py <= (plan_top_y - 1.0)
-            ]
-            if len(clipped) >= 2:
+            if render_policy.clip_overlays_to_plan_viewport:
+                clipped_geom = ShapelyLineString(paper_pts).intersection(clip_box)
+                if clipped_geom.is_empty:
+                    continue
+                parts = list(clipped_geom.geoms) if hasattr(clipped_geom, "geoms") else [clipped_geom]
+            else:
+                parts = [ShapelyLineString(paper_pts)]
+            label_placed = False
+            for part in parts:
+                part_coords = list(getattr(part, "coords", []))
+                if len(part_coords) < 2:
+                    continue
                 msp.add_lwpolyline(
-                    clipped,
+                    part_coords,
                     dxfattribs={
                         "layer": track.layer,
                         "color": track.color,
                         "lineweight": track.lineweight,
                     },
                 )
-                mid_pt = clipped[len(clipped) // 2]
-                msp.add_text(
-                    track.label,
-                    dxfattribs={
-                        "height": 2.2,
-                        "layer": track.layer,
-                        "style": "ESP_STYLE",
-                        "color": track.color,
-                    },
-                ).set_placement((mid_pt[0], mid_pt[1] + 2.5), align=TextEntityAlignment.BOTTOM_CENTER)
+                if not label_placed:
+                    mid_pt = part_coords[len(part_coords) // 2]
+                    msp.add_text(
+                        track.label,
+                        dxfattribs={
+                            "height": render_policy.overlay_label_height_mm,
+                            "layer": track.layer,
+                            "style": "ESP_STYLE",
+                            "color": track.color,
+                        },
+                    ).set_placement(
+                        (mid_pt[0], mid_pt[1] + render_policy.overlay_label_offset_mm),
+                        align=TextEntityAlignment.BOTTOM_CENTER,
+                    )
+                    label_placed = True
 
 
 if __name__ == "__main__":

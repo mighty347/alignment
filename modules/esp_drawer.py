@@ -570,11 +570,30 @@ class ESPDrawer:
         if len(chainages) == 0:
             return
 
-        # Determine max elevation for grid top (up to profile_max_height_m above datum, default 15m)
+        # Determine max elevation for grid top (expand automatically if sheet elevations exceed default)
         profile_max_h = float(
             self.config.get("drawing", {}).get("profile_max_height_m", 15.0)
         )
+        end_ch_grid = start_ch + (draw_length_mm / 1000.0) * self.h_scale
+        finite_elevs: list[float] = [
+            float(e) for e in egl if not np.isnan(e) and e != 0.0
+        ] + [
+            float(f) for f in fl if not np.isnan(f) and f != 0.0
+        ]
+        if profile_df is not None and not profile_df.empty and "chainage_m" in profile_df.columns:
+            p_mask = (profile_df["chainage_m"] >= start_ch - 1.0) & (profile_df["chainage_m"] <= end_ch_grid + 1.0)
+            p_sub = profile_df.loc[p_mask]
+            for col_n in (
+                "existing_rail_level_m", "existing_formation_level_m",
+                "proposed_rail_level_m", "erl_dn_m", "prl_4th_m", "pfl_4th_m",
+            ):
+                if col_n in p_sub.columns:
+                    vals = pd.to_numeric(p_sub[col_n], errors="coerce").dropna()
+                    finite_elevs.extend(float(v) for v in vals if v != 0.0)
+
         max_grid_elev = datum_elev + profile_max_h
+        if finite_elevs:
+            max_grid_elev = max(max_grid_elev, math.ceil((max(finite_elevs) + 2.0) / 5.0) * 5.0)
         max_y = self._elev_to_y(max_grid_elev, datum_elev, origin_y)
 
         # ── Y-Axis Elevation Labels (Left Edge) ─────────────
@@ -613,11 +632,14 @@ class ESPDrawer:
         # ── Vertical Grid Lines (10m Blue Lines from Datum to EGL) ────────
         ch_10m = start_ch
         end_ch = start_ch + (draw_length_mm / 1000.0) * self.h_scale
+        valid_egl_mask = ~np.isnan(egl) if len(egl) > 0 else np.array([], dtype=bool)
+        if np.any(valid_egl_mask & (egl != 0.0)):
+            valid_egl_mask = valid_egl_mask & (egl != 0.0)
         while ch_10m <= end_ch + 0.001:
-            if len(chainages) > 0 and len(egl) > 0:
-                egl_val = float(np.interp(ch_10m, chainages, egl))
+            if len(chainages) > 0 and np.any(valid_egl_mask):
+                egl_val = float(np.interp(ch_10m, chainages[valid_egl_mask], egl[valid_egl_mask]))
                 # Skip invalid 0.0 values (typically caused by DEM missing data at edges)
-                if egl_val != 0.0:
+                if egl_val != 0.0 and not math.isnan(egl_val):
                     x = self._ch_to_x(ch_10m, origin_x, start_ch=start_ch)
                     y_egl = self._elev_to_y(egl_val, datum_elev, origin_y)
                     
@@ -659,10 +681,11 @@ class ESPDrawer:
 
 
         # ── EGL polyline (black / dark blue ground line) ────────────────────
+        has_nonzero_egl = bool(len(egl) > 0 and np.any(~np.isnan(egl) & (egl != 0.0)))
         egl_pts = [
             (self._ch_to_x(c, origin_x, start_ch=start_ch), self._elev_to_y(e, datum_elev, origin_y))
             for c, e in zip(chainages, egl)
-            if not np.isnan(e)
+            if not np.isnan(e) and (not has_nonzero_egl or e != 0.0)
         ]
         if egl_pts:
             msp.add_lwpolyline(
@@ -1047,7 +1070,7 @@ class ESPDrawer:
 
         # Auto-load bridge list if not provided
         if bridge_df is None or (isinstance(bridge_df, pd.DataFrame) and bridge_df.empty):
-            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path", "D:/ESP-Backup/Bridge_List_OP2.xlsx")
+            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path")
             if br_path_cfg:
                 br_path = Path(br_path_cfg)
                 if not br_path.is_absolute():
@@ -1390,18 +1413,30 @@ class ESPDrawer:
                     fl_val = float(np.interp(ch, chainages[mask], fl[mask]))
                     pfl_y = self._elev_to_y(fl_val, datum_elev, origin_y)
 
-            start_along = 8.0 if stagger_toggle else 2.0
-            text_h = 2.8
-            char_w = text_h * 0.72  # Average character width for AutoCAD font
+            start_along = 6.0 if stagger_toggle else 1.5
+            text_h = 2.2
+            char_w = text_h * 0.70  # Average character width for AutoCAD font
             text_len = len(label_text) * char_w
-            leader_len = start_along + text_len + 2.5
+            leader_len = start_along + text_len + 2.0
 
             angle_rad = math.radians(60)
             cos_60 = math.cos(angle_rad)
             sin_60 = math.sin(angle_rad)
 
-            dx = leader_len * cos_60
-            dy = leader_len * sin_60
+            right_limit = origin_x + draw_length_mm - 2.0
+            if cx + leader_len * cos_60 > right_limit and cx - leader_len * cos_60 >= origin_x + 2.0:
+                # Mirror to 120° (up-left) near right edge so leader does not enter sidebar
+                dx = -leader_len * cos_60
+                dy = leader_len * sin_60
+                text_rot = 120.0
+                text_x = cx - start_along * cos_60 - 0.5 * sin_60
+                text_y = max_y + start_along * sin_60 - 0.5 * cos_60
+            else:
+                dx = leader_len * cos_60
+                dy = leader_len * sin_60
+                text_rot = 60.0
+                text_x = cx + start_along * cos_60 - 0.5 * sin_60
+                text_y = max_y + start_along * sin_60 + 0.5 * cos_60
 
             end_x = cx + dx
             end_y = max_y + dy
@@ -1415,17 +1450,15 @@ class ESPDrawer:
             else:
                 msp.add_line((raw_cx, pfl_y), (raw_cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
 
-            # 2. 60° Slanted leader line starting directly from (cx, max_y)
+            # 2. Slanted leader line starting directly from (cx, max_y)
             msp.add_line((cx, max_y), (end_x, end_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
 
-            text_x = cx + start_along * cos_60 - 0.5 * sin_60
-            text_y = max_y + start_along * sin_60 + 0.5 * cos_60
             text_color = self.COL_WHITE if is_existing else self.COL_RED
             text_layer = "DATA_BLACK" if is_existing else "DATA_RED"
 
             txt_call = msp.add_text(
                 label_text,
-                dxfattribs={"height": 2.8, "rotation": 60, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
+                dxfattribs={"height": text_h, "rotation": text_rot, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
             )
             txt_call.set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
 
@@ -1634,7 +1667,8 @@ class ESPDrawer:
         Text is centered vertically on the row and placed in the mid-cell position.
         """
         max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))
-        text_h = max(2.0, max_text_h)
+        col_w_20m = (20.0 / self.h_scale) * 1000.0 if self.h_scale > 0 else 4.0
+        text_h = min(max_text_h, max(1.4, col_w_20m * 0.65))
         layer = "DATA_RED" if color == self.COL_RED else "DATA_BLACK"
 
         positions = self._get_label_positions(chainages, origin_x, text_h, start_ch=start_ch)
@@ -1702,7 +1736,8 @@ class ESPDrawer:
             return
 
         max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))
-        text_h = max(2.0, max_text_h)
+        col_w_20m = (20.0 / self.h_scale) * 1000.0 if self.h_scale > 0 else 4.0
+        text_h = min(max_text_h, max(1.4, col_w_20m * 0.65))
         layer = "DATA_RED" if color == self.COL_RED else "DATA_BLACK"
         positions = self._get_label_positions(chainages, origin_x, text_h, start_ch=start_ch)
         prof_ch = profile_df["chainage_m"].values
@@ -1752,6 +1787,10 @@ class ESPDrawer:
     ) -> None:
         """Draw the vertical geometry band using the selected gradient style."""
         rh = row_height if row_height is not None else self.row_height
+        """Draw standard Indian Railways vertical geometry band (sloped rise/fall lines, PVI diamond tags, length & grade text)."""
+        rh = float(row_height) if (row_height is not None and row_height > 0) else self.row_height
+        draw_col = self.COL_RED if color is None else color
+        layer_name = "DATA_BLACK" if draw_col == self.COL_BLACK else "VGEOM"
         cy = row_top_y - rh / 2.0
         bot_y = row_top_y - rh
         max_right_x = origin_x + draw_length_mm
@@ -1759,8 +1798,8 @@ class ESPDrawer:
 
         if vip_df is None or vip_df.empty:
             # Fallback: draw flat LEVEL baseline across sheet
-            msp.add_line((origin_x, cy), (max_right_x, cy), dxfattribs={"layer": "VGEOM", "color": self.COL_RED, "lineweight": 18})
-            txt = msp.add_text("LEVEL", dxfattribs={"height": 2.0, "layer": "VGEOM", "style": "ESP_STYLE", "color": self.COL_RED})
+            msp.add_line((origin_x, cy), (max_right_x, cy), dxfattribs={"layer": layer_name, "color": draw_col, "lineweight": 18})
+            txt = msp.add_text("LEVEL", dxfattribs={"height": 2.0, "layer": layer_name, "style": "ESP_STYLE", "color": draw_col})
             txt.set_placement(((origin_x + max_right_x) / 2.0, cy + 0.8), align=TextEntityAlignment.BOTTOM_CENTER)
             return
 
@@ -1878,14 +1917,14 @@ class ESPDrawer:
                     ]
                     msp.add_lwpolyline(
                         pts,
-                        dxfattribs={"layer": "VGEOM", "color": self.COL_RED, "lineweight": 22}
+                        dxfattribs={"layer": layer_name, "color": draw_col, "lineweight": 22}
                     )
 
                     # Central vertical divider line
                     msp.add_line(
                         (x, y_bot),
                         (x, y_top),
-                        dxfattribs={"layer": "VGEOM", "color": self.COL_RED, "lineweight": 18}
+                        dxfattribs={"layer": layer_name, "color": draw_col, "lineweight": 18}
                     )
 
                     # Left column: CH:<chainage> (rotated 90°)
@@ -1895,9 +1934,9 @@ class ESPDrawer:
                         dxfattribs={
                             "height": 1.6,
                             "rotation": 90,
-                            "layer": "VGEOM",
+                            "layer": layer_name,
                             "style": "ESP_STYLE",
-                            "color": self.COL_RED,
+                            "color": draw_col,
                         }
                     ).set_placement((x - dx / 2.0, (y_bot + y_top) / 2.0), align=TextEntityAlignment.MIDDLE_CENTER)
 
@@ -1908,9 +1947,9 @@ class ESPDrawer:
                         dxfattribs={
                             "height": 1.6,
                             "rotation": 90,
-                            "layer": "VGEOM",
+                            "layer": layer_name,
                             "style": "ESP_STYLE",
-                            "color": self.COL_RED,
+                            "color": draw_col,
                         }
                     ).set_placement((x + dx / 2.0, (y_bot + y_top) / 2.0), align=TextEntityAlignment.MIDDLE_CENTER)
 
@@ -1995,9 +2034,9 @@ class ESPDrawer:
                 dxfattribs={
                     "height": 1.7,
                     "rotation": rot_deg,
-                    "layer": "VGEOM",
+                    "layer": layer_name,
                     "style": "ESP_STYLE",
-                    "color": self.COL_RED,
+                    "color": draw_col,
                 }
             )
             txt1.set_placement((tx1, ty1), align=TextEntityAlignment.BOTTOM_CENTER)
@@ -2010,9 +2049,9 @@ class ESPDrawer:
                 dxfattribs={
                     "height": 1.7,
                     "rotation": rot_deg,
-                    "layer": "VGEOM",
+                    "layer": layer_name,
                     "style": "ESP_STYLE",
-                    "color": self.COL_RED,
+                    "color": draw_col,
                 }
             )
             txt2.set_placement((tx2, ty2), align=TextEntityAlignment.TOP_CENTER)
@@ -2445,8 +2484,12 @@ class ESPDrawer:
         def _has_valid_data(arr: Optional[np.ndarray]) -> bool:
             return arr is not None and len(arr) > 0 and bool(np.any(np.isfinite(arr)))
 
+        exg_grad_path_str = self.config.get("paths", {}).get("existing_gradient_excel_path")
+        has_exg_grad_file = bool(exg_grad_path_str and Path(exg_grad_path_str).exists())
+
         candidate_bands: list[dict[str, Any]] = [
             {"id": "vgeom", "label": "VERTICAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": (vip_df is not None and not vip_df.empty) or _has_valid_data(fl)},
+            {"id": "exg_vgeom", "label": "EXISTING VERTICAL GEOMETRY", "color": self.COL_BLACK, "is_geom": True, "available": has_exg_grad_file or _has_valid_data(efl) or _has_valid_data(erl)},
             {"id": "hgeom", "label": "HORIZONTAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": (ip_df is not None and not ip_df.empty)},
             {"id": "cut_fill", "label": "PRO. BANK/CUTTING (THROUGH) PROP. DN MAIN", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(cf)},
             {"id": "diff_prl_erl", "label": "DIF. BETWEEN PROP. DN MAIN (THROUGH) RAIL LEVEL & EXG. UP MAIN RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(diff)},
@@ -2458,12 +2501,19 @@ class ESPDrawer:
             {"id": "chainage", "label": "CHAINAGE", "color": self.COL_BLACK, "is_geom": False, "available": len(chainages) > 0},
         ]
 
+        if self.template is None:
+            return [b for b in candidate_bands if b["available"] and (b["id"] != "exg_vgeom" or has_exg_grad_file)]
+
         def _resolve_band_id(k_str: str, lbl_str: str) -> str:
             s = f"{k_str} {lbl_str}".lower()
             if any(x in s for x in ["diff", "dif."]):
                 return "diff_prl_erl"
             if any(x in s for x in ["cut", "bank", "fill"]):
                 return "cut_fill"
+            if any(x in s for x in ["grad", "vgeom", "vert"]):
+                if any(x in s for x in ["exg", "ex.", "exist"]):
+                    return "exg_vgeom"
+                return "vgeom"
             if any(x in s for x in ["prop", "pro."]) and "rail" in s:
                 return "prl"
             if any(x in s for x in ["prop", "pro."]) and "formation" in s:
@@ -2476,12 +2526,11 @@ class ESPDrawer:
                 return "egl"
             if any(x in s for x in ["chainage", "ch."]):
                 return "chainage"
-            if any(x in s for x in ["grad", "vgeom", "vert"]):
-                return "vgeom"
             if any(x in s for x in ["curve", "hgeom", "horiz"]):
                 return "hgeom"
             key_defaults = {
                 "vgeom": "vgeom", "gradient": "vgeom", "vertical_geometry": "vgeom", "gradient_and_vertical_curves": "vgeom",
+                "exg_vgeom": "exg_vgeom", "existing_gradient": "exg_vgeom", "exg_gradient": "exg_vgeom", "existing_vertical_geometry": "exg_vgeom",
                 "hgeom": "hgeom", "horizontal_curve": "hgeom", "horizontal_curves": "hgeom", "horizontal_geometry": "hgeom",
                 "cut_fill": "cut_fill", "cutting_filling": "cut_fill",
                 "diff_prl_erl": "diff_prl_erl",
@@ -2576,6 +2625,54 @@ class ESPDrawer:
         return ordered_bands
 
     # -------------------------------------------------------------------------
+    def _resolve_existing_vip_df(
+        self,
+        chainages: np.ndarray,
+        efl: np.ndarray,
+        erl: np.ndarray,
+    ) -> pd.DataFrame:
+        """Load Existing Track VIP DataFrame from staged schedule or derive from EFL/ERL."""
+        exg_grad_str = self.config.get("paths", {}).get("existing_gradient_excel_path")
+        if exg_grad_str:
+            exg_path = Path(exg_grad_str)
+            if exg_path.exists():
+                try:
+                    from modules.vertical_alignment import VerticalAlignment
+                    return VerticalAlignment(self.config).read_gradient_excel(exg_path)
+                except Exception as exc:
+                    self.logger.warning("Failed reading existing_gradient_excel_path '%s': %s", exg_path, exc)
+
+        elev_arr = efl if np.any(np.isfinite(efl)) else erl
+        mask = np.isfinite(chainages) & np.isfinite(elev_arr)
+        if int(np.sum(mask)) < 2:
+            return pd.DataFrame()
+
+        chs = chainages[mask]
+        els = elev_arr[mask]
+        vips: list[dict[str, Any]] = [{"vip_index": 0, "chainage_m": float(chs[0]), "elevation_m": float(els[0])}]
+        prev_g: Optional[float] = None
+        for i in range(1, len(chs) - 1):
+            dx1 = chs[i] - vips[-1]["chainage_m"]
+            dx2 = chs[i + 1] - chs[i]
+            if dx1 <= 0.1 or dx2 <= 0.1:
+                continue
+            g1 = ((els[i] - vips[-1]["elevation_m"]) / dx1) * 100.0
+            g2 = ((els[i + 1] - els[i]) / dx2) * 100.0
+            if prev_g is None:
+                prev_g = g1
+            if abs(g2 - prev_g) > 0.02:
+                vips.append({"vip_index": len(vips), "chainage_m": float(chs[i]), "elevation_m": float(els[i])})
+                prev_g = g2
+        vips.append({"vip_index": len(vips), "chainage_m": float(chs[-1]), "elevation_m": float(els[-1])})
+        for idx in range(len(vips)):
+            if idx < len(vips) - 1:
+                dx = vips[idx + 1]["chainage_m"] - vips[idx]["chainage_m"]
+                dy = vips[idx + 1]["elevation_m"] - vips[idx]["elevation_m"]
+                vips[idx]["gradient_pct"] = (dy / dx * 100.0) if dx > 0 else 0.0
+            else:
+                vips[idx]["gradient_pct"] = vips[idx - 1]["gradient_pct"] if idx > 0 else 0.0
+        return pd.DataFrame(vips)
+
     def _draw_data_rows(
         self,
         msp: Any,
@@ -2624,6 +2721,43 @@ class ESPDrawer:
         labels = [(b["label"], b["color"]) for b in active_bands]
         self._draw_label_column(msp, origin_x, origin_y, labels, label_width, row_heights=row_heights)
 
+        # ── Build 20m interval grid for non-chainage data bands & ticks ─────
+        tick_step_m = 20.0
+        if len(chainages) >= 1:
+            c_lo = min(float(start_ch), float(np.nanmin(chainages)))
+            c_hi = float(np.nanmax(chainages))
+            first_20 = math.ceil((c_lo - 1e-6) / tick_step_m) * tick_step_m
+            last_20 = math.floor((c_hi + 1e-6) / tick_step_m) * tick_step_m
+            pts_20: list[float] = []
+            if c_lo < first_20 - 0.5:
+                pts_20.append(round(c_lo, 3))
+            if last_20 >= first_20:
+                pts_20.extend(np.round(np.arange(first_20, last_20 + 0.5 * tick_step_m, tick_step_m, dtype=float), 3).tolist())
+            ch_20m = np.array(pts_20, dtype=float) if pts_20 else chainages.copy()
+        else:
+            ch_20m = chainages.copy()
+
+        def _interp_to_20m(arr: np.ndarray) -> np.ndarray:
+            if len(ch_20m) == 0 or len(chainages) == 0 or len(arr) == 0:
+                return np.full(len(ch_20m), np.nan, dtype=float)
+            valid_m = np.isfinite(chainages) & np.isfinite(arr)
+            if not np.any(valid_m):
+                return np.full(len(ch_20m), np.nan, dtype=float)
+            ch_v = chainages[valid_m]
+            arr_v = arr[valid_m]
+            order = np.argsort(ch_v)
+            ch_v = ch_v[order]
+            arr_v = arr_v[order]
+            return np.interp(ch_20m, ch_v, arr_v, left=float(arr_v[0]), right=np.nan)
+
+        egl_20 = _interp_to_20m(egl)
+        fl_20 = _interp_to_20m(fl)
+        prl_20 = _interp_to_20m(prl)
+        cf_20 = _interp_to_20m(cf)
+        efl_20 = _interp_to_20m(efl)
+        erl_20 = _interp_to_20m(erl)
+        diff_20 = _interp_to_20m(diff)
+
         # ── 1.0mm Station Ticks at Top & Bottom of Data Rows (skip geometry rows and chainage row) ──
         tick_h = float(self.config.get("drawing", {}).get("tick_line_length_mm", 1.0))
         for r_idx, band in enumerate(active_bands):
@@ -2631,7 +2765,7 @@ class ESPDrawer:
                 continue
             y_top = origin_y - cum_offsets[r_idx]
             y_bot = origin_y - cum_offsets[r_idx + 1]
-            for c in chainages:
+            for c in ch_20m:
                 x = self._ch_to_x(c, origin_x, start_ch=start_ch)
                 msp.add_line((x, y_top), (x, y_top - tick_h), dxfattribs={"layer": "DATA_BORDER", "color": self.COL_BLACK, "lineweight": 13})
                 msp.add_line((x, y_bot), (x, y_bot + tick_h), dxfattribs={"layer": "DATA_BORDER", "color": self.COL_BLACK, "lineweight": 13})
@@ -2648,6 +2782,7 @@ class ESPDrawer:
             row_bot_y = origin_y - cum_offsets[r_idx + 1]
             row_cy = (row_top_y + row_bot_y) / 2.0
 
+            row_h_cur = row_top_y - row_bot_y
             if b_id == "vgeom":
                 self._draw_vertical_geometry_row(
                     msp, vip_df, origin_x, row_top_y, draw_length_mm=draw_length_mm, start_ch=start_ch,
@@ -2662,12 +2797,13 @@ class ESPDrawer:
                 )
             elif b_id == "cut_fill":
                 max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))
-                text_h = max(2.0, max_text_h)
-                positions = self._get_label_positions(chainages, origin_x, text_h, start_ch=start_ch)
+                col_w_20m = (20.0 / self.h_scale) * 1000.0 if self.h_scale > 0 else 4.0
+                text_h = min(max_text_h, max(1.4, col_w_20m * 0.65))
+                positions = self._get_label_positions(ch_20m, origin_x, text_h, start_ch=start_ch)
                 for idx, x in positions:
-                    if idx >= len(cf):
+                    if idx >= len(cf_20):
                         continue
-                    v = cf[idx]
+                    v = cf_20[idx]
                     if np.isnan(v):
                         continue
                     val_str = f"{v:.3f}"
@@ -2685,27 +2821,30 @@ class ESPDrawer:
                     )
                     txt.set_placement((x, row_cy), align=TextEntityAlignment.MIDDLE_CENTER)
             elif b_id == "diff_prl_erl":
-                self._draw_row_values(msp, chainages, diff, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
+                self._draw_row_values(msp, ch_20m, diff_20, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "prl":
-                self._draw_row_values(msp, chainages, prl, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
+                self._draw_row_values(msp, ch_20m, prl_20, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "pfl":
-                self._draw_row_values(msp, chainages, fl, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
+                self._draw_row_values(msp, ch_20m, fl_20, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "erl":
-                self._draw_row_values(msp, chainages, erl, origin_x, row_cy, self.COL_BLACK, fmt="{:.3f}", start_ch=start_ch)
+                self._draw_row_values(msp, ch_20m, erl_20, origin_x, row_cy, self.COL_BLACK, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "efl":
-                self._draw_row_values(msp, chainages, efl, origin_x, row_cy, self.COL_BLACK, fmt="{:.3f}", start_ch=start_ch)
+                self._draw_row_values(msp, ch_20m, efl_20, origin_x, row_cy, self.COL_BLACK, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "egl":
-                self._draw_row_values(msp, chainages, egl, origin_x, row_cy, self.COL_BLACK, fmt="{:.3f}", start_ch=start_ch)
+                self._draw_row_values(msp, ch_20m, egl_20, origin_x, row_cy, self.COL_BLACK, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "chainage":
                 interval_m = float(self.config.get("chainage", {}).get("interval_m", 20.0))
                 col_w_mm   = (interval_m / self.h_scale) * 1000.0
                 max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))
                 text_h_ch  = min(max_text_h, max(1.0, col_w_mm * 0.80))
-                positions = self._get_label_positions(chainages, origin_x, text_h_ch, start_ch=start_ch)
+                ch_display = chainages
+                if len(chainages) == 0 or float(start_ch) < float(chainages[0]) - 0.5:
+                    ch_display = np.concatenate(([float(start_ch)], chainages))
+                positions = self._get_label_positions(ch_display, origin_x, text_h_ch, start_ch=start_ch)
                 for idx, x in positions:
-                    if idx >= len(chainages):
+                    if idx >= len(ch_display):
                         continue
-                    c = chainages[idx]
+                    c = ch_display[idx]
                     ch_str = self._format_chainage(c)
                     txt = msp.add_text(
                         ch_str,
@@ -2756,8 +2895,11 @@ class ESPDrawer:
         max_n: float,
         to_plan_coords: Any,
     ) -> None:
-        """Read shapefiles from ROB_Topomap_SHP and plot within the bbox."""
-        shp_dir = Path("D:/ESP/ROB_Topomap_SHP")
+        """Read shapefiles from configured topomap_shp_dir and plot within the bbox."""
+        shp_dir_cfg = self.config.get("paths", {}).get("topomap_shp_dir") or self.config.get("paths", {}).get("topomap_dir")
+        if not shp_dir_cfg:
+            return
+        shp_dir = Path(shp_dir_cfg)
         if not shp_dir.exists():
             self.logger.warning("Topomap shapefile directory not found: %s", shp_dir)
             return
@@ -2893,7 +3035,7 @@ class ESPDrawer:
         data_origin_y = margin_bot + data_band_h
         profile_origin_y = data_origin_y
 
-        valid_egl = [e for e in egl if e != 0.0]
+        valid_egl = [e for e in egl if not np.isnan(e) and e != 0.0]
         start_egl = float(valid_egl[0]) if valid_egl else 0.0
         datum_elev = math.floor((start_egl - 20.0) / 5.0) * 5.0
 
@@ -2997,7 +3139,7 @@ class ESPDrawer:
                 dxf_out_alt = self.outputs_dir / "longitudinal_section.dxf"
                 pdf_out = self.outputs_dir / "engineering_scale_plan.pdf"
 
-                egl_all = df["elevation_m"].fillna(0).values
+                egl_all = pd.to_numeric(df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in df.columns else np.full(len(chainages_all), np.nan)
                 fl_all = df["formation_level_m"].fillna(0).values
 
                 meta = self._render_sheet(
@@ -3041,7 +3183,7 @@ class ESPDrawer:
                         continue
 
                     chainages_c = df_chunk["chainage_m"].values
-                    egl_c = df_chunk["elevation_m"].fillna(0).values
+                    egl_c = pd.to_numeric(df_chunk["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in df_chunk.columns else np.full(len(chainages_c), np.nan)
                     fl_c = df_chunk["formation_level_m"].fillna(0).values
 
                     vip_c = None
@@ -3204,7 +3346,7 @@ class ESPDrawer:
         diff       = prl - erl
 
         # ── Middle Section: Surface Elevation Profile View (EGL ground line, PFL line, DATUM, Blue fill) ──
-        valid_egl = [e for e in egl if e != 0.0]
+        valid_egl = [e for e in egl if not np.isnan(e) and e != 0.0]
         start_egl = float(valid_egl[0]) if valid_egl else 0.0
         datum_elev = math.floor((start_egl - 20.0) / 5.0) * 5.0
 
@@ -3468,8 +3610,8 @@ class ESPDrawer:
 
             if profile_df is not None and not profile_df.empty and "chainage_m" in profile_df.columns:
                 ch_all  = profile_df["chainage_m"].values
-                egl_all = profile_df["elevation_m"].fillna(0).values if "elevation_m" in profile_df.columns else np.zeros(len(ch_all))
-                fl_all  = profile_df["formation_level_m"].fillna(0).values if "formation_level_m" in profile_df.columns else egl_all.copy()
+                egl_all = pd.to_numeric(profile_df["elevation_m"], errors="coerce").to_numpy(dtype=float) if "elevation_m" in profile_df.columns else np.full(len(ch_all), np.nan)
+                fl_all  = profile_df["formation_level_m"].fillna(0).values if "formation_level_m" in profile_df.columns else np.nan_to_num(egl_all, nan=0.0)
                 total_length_m = float(ch_all[-1]) if len(ch_all) > 0 else total_length_m
             else:
                 interval_m = float(self.config.get("chainage", {}).get("interval_m", 20.0))

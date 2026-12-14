@@ -415,9 +415,11 @@ class KMLReader:
             if len(chained_tokens) >= 2:
                 fast_path_coords = chained_tokens
 
-        aecc_placemarks = root.xpath(".//*[local-name()='Placemark'][contains(translate(.//*[local-name()='name']/text(), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'ALIGNMENT') or contains(translate(.//*[local-name()='name']/text(), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'AECC')]")
-        
-        target_elements = []
+        aecc_placemarks = root.xpath(
+            ".//*[local-name()='Placemark'][contains(translate(.//*[local-name()='name']/text(), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'ALIGNMENT') "
+            "or contains(translate(.//*[local-name()='name']/text(), 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'), 'AECC')]"
+        )
+
         target_name = (self.config or {}).get("kml_reader", {}).get("target_alignment_name") or (self.config or {}).get("target_alignment_name")
 
         if aecc_placemarks:
@@ -430,7 +432,7 @@ class KMLReader:
                         matched_pms.append(pm)
                 if matched_pms:
                     logger.info("Found %d placemark(s) matching target alignment name '%s'.", len(matched_pms), target_name)
-            
+
             if not matched_pms:
                 for pm in aecc_placemarks:
                     desc_text = "".join(pm.xpath(".//*[local-name()='description']//text()"))
@@ -440,28 +442,11 @@ class KMLReader:
             selected_pms = matched_pms if matched_pms else aecc_placemarks
             logger.info("Selected %d primary Civil 3D alignment placemark(s).", len(selected_pms))
             for pm in selected_pms:
-                coords_elems = pm.xpath(".//*[local-name()='coordinates']")
-                target_elements.extend(coords_elems)
-        
-        if not target_elements:
-            target_elements = root.xpath(".//*[local-name()='coordinates']")
+                all_segments.extend(self._extract_segments_from_node(pm))
 
-        if target_elements:
-            logger.debug("Parsing %d <coordinates> element(s).", len(target_elements))
-            for elem in target_elements:
-                segment = self._parse_coord_text(elem.text or "")
-                if segment and len(segment) > 1:
-                    lons = [c[0] for c in segment]
-                    lats = [c[1] for c in segment]
-                    mean_lon = float(np.mean(lons))
-                    mean_lat = float(np.mean(lats))
-                    
-                    if not (68.0 <= mean_lon <= 97.0 and 6.0 <= mean_lat <= 38.0):
-                        continue
-                        
-                    extent_m = math.hypot((max(lons) - min(lons)) * 111000.0, (max(lats) - min(lats)) * 111000.0)
-                    if 0.1 <= extent_m <= 50000.0:
-                        all_segments.append(segment)
+        # Fall back to scanning the full document if AECC placemarks yielded no multi-point LineStrings
+        if not all_segments:
+            all_segments.extend(self._extract_segments_from_node(root))
 
         if not all_segments and not fast_path_coords:
             raise KMLReadError(
@@ -567,6 +552,73 @@ class KMLReader:
 
         logger.debug("Total coordinates extracted from the Main Line KML segment: %d", len(coords))
         return coords, all_segments
+
+    def _extract_segments_from_node(
+        self,
+        node: etree._Element,
+    ) -> list[list[tuple[float, float, float]]]:
+        """Extract valid multi-point coordinate segments from a KML XML node.
+
+        Checks ``<LineString>/<coordinates>`` first, then ``<gx:Track>/<gx:coord>``,
+        and finally any remaining ``<coordinates>`` elements. Filters out
+        non-finite, origin ``(0, 0)``, out-of-range WGS84, and zero-length (< 0.1m)
+        segments without imposing an artificial upper corridor length cap.
+        """
+        raw_segments: list[list[tuple[float, float, float]]] = []
+
+        linestring_coords = node.xpath(".//*[local-name()='LineString']/*[local-name()='coordinates']")
+        for elem in linestring_coords:
+            seg = self._parse_coord_text(elem.text or "")
+            if len(seg) > 1:
+                raw_segments.append(seg)
+
+        if not raw_segments:
+            for track_el in node.xpath(".//*[local-name()='Track']"):
+                seg = self._parse_gx_track(track_el)
+                if len(seg) > 1:
+                    raw_segments.append(seg)
+
+        if not raw_segments:
+            for elem in node.xpath(".//*[local-name()='coordinates']"):
+                seg = self._parse_coord_text(elem.text or "")
+                if len(seg) > 1:
+                    raw_segments.append(seg)
+
+        valid_segments: list[list[tuple[float, float, float]]] = []
+        for segment in raw_segments:
+            lons = [c[0] for c in segment]
+            lats = [c[1] for c in segment]
+            if not all(math.isfinite(v) for v in lons + lats):
+                continue
+            mean_lon = float(np.mean(lons))
+            mean_lat = float(np.mean(lats))
+            if not (-180.0 <= mean_lon <= 180.0 and -90.0 <= mean_lat <= 90.0):
+                continue
+            if abs(mean_lon) < 1e-6 and abs(mean_lat) < 1e-6:
+                continue
+            extent_m = math.hypot((max(lons) - min(lons)) * 111000.0, (max(lats) - min(lats)) * 111000.0)
+            if extent_m >= 0.1:
+                valid_segments.append(segment)
+
+        return valid_segments
+
+    @staticmethod
+    def _parse_gx_track(track_el: etree._Element) -> list[tuple[float, float, float]]:
+        """Parse Google Earth ``<gx:Track>`` ``<gx:coord>`` elements into (lon, lat, alt) tuples."""
+        coords: list[tuple[float, float, float]] = []
+        for coord_el in track_el.xpath(".//*[local-name()='coord']"):
+            parts = (coord_el.text or "").strip().split()
+            if len(parts) < 2:
+                continue
+            try:
+                lon = float(parts[0])
+                lat = float(parts[1])
+                alt = float(parts[2]) if len(parts) > 2 else 0.0
+            except ValueError:
+                continue
+            if math.isfinite(lon) and math.isfinite(lat) and math.isfinite(alt):
+                coords.append((lon, lat, alt))
+        return coords
 
     @staticmethod
     def _parse_coord_text(

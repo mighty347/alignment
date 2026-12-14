@@ -147,9 +147,21 @@ class PlanTextCollisionManager:
     leader line offsets across multiple tiers, track-side flipping (LHS/RHS), and clearance checks.
     """
 
-    def __init__(self, buffer_padding: float = 0.25) -> None:
+    def __init__(
+        self,
+        buffer_padding: float = 0.25,
+        viewport_bounds: Optional[tuple[float, float, float, float]] = None,
+    ) -> None:
         self.placed_polygons: list[Polygon] = []
         self.buffer_padding = buffer_padding
+        self.viewport_bounds = viewport_bounds
+
+    def _in_viewport(self, poly: Polygon) -> bool:
+        if self.viewport_bounds is None:
+            return True
+        vx0, vy0, vx1, vy1 = self.viewport_bounds
+        minx, miny, maxx, maxy = poly.bounds
+        return minx >= vx0 and miny >= vy0 and maxx <= vx1 and maxy <= vy1
 
     def register_box(self, poly: Optional[Polygon]) -> None:
         """Register an occupied bounding polygon into the manager."""
@@ -162,8 +174,10 @@ class PlanTextCollisionManager:
                 self.placed_polygons.append(poly)
 
     def is_clear(self, poly: Optional[Polygon]) -> bool:
-        """Return True if candidate polygon does not intersect any placed polygon."""
+        """Return True if candidate polygon is inside viewport_bounds and does not intersect any placed polygon."""
         if poly is None or poly.is_empty:
+            return False
+        if not self._in_viewport(poly):
             return False
         for placed in self.placed_polygons:
             try:
@@ -244,6 +258,9 @@ class PlanTextCollisionManager:
         if allow_flip_side:
             sides_to_try.append(-preferred_side)
 
+        best_in_bounds: Optional[tuple[float, tuple[float, float], tuple[float, float], Polygon, float, float]] = None
+        best_any: Optional[tuple[float, tuple[float, float], tuple[float, float], Polygon, float, float]] = None
+
         for side in sides_to_try:
             perp = heading + (side * math.pi / 2.0)
             perp_dx, perp_dy = math.cos(perp), math.sin(perp)
@@ -268,8 +285,35 @@ class PlanTextCollisionManager:
                     self.register_box(cand_poly)
                     return end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side
 
-        # Fallback to outermost tier on preferred side
-        fallback_offset = candidate_tiers[-1] + 12.0
+                overlap_area = 0.0
+                for placed in self.placed_polygons:
+                    try:
+                        if cand_poly.intersects(placed):
+                            overlap_area += cand_poly.intersection(placed).area
+                    except Exception:
+                        pass
+
+                if self._in_viewport(cand_poly):
+                    if best_in_bounds is None or overlap_area < best_in_bounds[0]:
+                        best_in_bounds = (overlap_area, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+                else:
+                    overshoot = 0.0
+                    if self.viewport_bounds is not None:
+                        vx0, vy0, vx1, vy1 = self.viewport_bounds
+                        minx, miny, maxx, maxy = cand_poly.bounds
+                        overshoot = max(0.0, vx0 - minx) + max(0.0, vy0 - miny) + max(0.0, maxx - vx1) + max(0.0, maxy - vy1)
+                    score = overshoot * 1000.0 + overlap_area
+                    if best_any is None or score < best_any[0]:
+                        best_any = (score, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+
+        chosen = best_in_bounds or best_any
+        if chosen is not None:
+            _, end_cand, t_pt, chosen_poly, r_deg, chosen_side = chosen
+            self.register_box(chosen_poly)
+            return end_cand, t_pt, chosen_poly, r_deg, chosen_side
+
+        # Fallback to first tier on preferred side
+        fallback_offset = candidate_tiers[0]
         perp = heading + (preferred_side * math.pi / 2.0)
         perp_dx, perp_dy = math.cos(perp), math.sin(perp)
         r_deg = math.degrees(perp) % 360.0
@@ -1006,8 +1050,6 @@ class PlanDrawer:
         candidates = [
             paths_cfg.get("topomap_shp_dir"),
             paths_cfg.get("topomap_dir"),
-            _PROJECT_ROOT / "Kanthi_Topomap_SHP",
-            _PROJECT_ROOT.parent / "Kanthi_Topomap_SHP",
         ]
         for c in candidates:
             if c:
@@ -2749,7 +2791,8 @@ class PlanDrawer:
         topo_path: Optional[str | Path] = None,
         epsg_code: Optional[str] = None,
         align_res: Optional[Any] = None,
-    ) -> None:
+        align_start_ch: Optional[float] = None,
+    ) -> Optional[Any]:
         """Render the 2D Plan View (track centerline, 100m ticks, curve callouts, table, north arrow, topo layer)
         onto the top section of a shared composite DXF sheet.
         """
@@ -2777,7 +2820,7 @@ class PlanDrawer:
         #     )
         
         if bridge_df is None or (isinstance(bridge_df, pd.DataFrame) and bridge_df.empty):
-            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path", "D:/ESP/Bridge_List_OP2.xlsx")
+            br_path_cfg = self.config.get("paths", {}).get("bridge_list_path")
             if br_path_cfg:
                 br_path = Path(br_path_cfg)
                 if not br_path.is_absolute():
@@ -2799,10 +2842,21 @@ class PlanDrawer:
         if reconstructed_line is None or reconstructed_line.is_empty:
             return
 
+        if align_start_ch is None:
+            align_start_ch = float(
+                getattr(align_res, "start_chainage_m", 0.0)
+                or self.config.get("alignment", {}).get("start_chainage", 0.0)
+                or 0.0
+            )
+        line_len_m = float(reconstructed_line.length)
+
         plan_area_h = plan_top_y - plan_bot_y
         num_pts = max(100, int(draw_length_m / 10.0))
         sample_chs = np.linspace(start_ch, end_ch, num_pts)
-        pts_2d = [reconstructed_line.interpolate(s) for s in sample_chs]
+        pts_2d = [
+            reconstructed_line.interpolate(min(line_len_m, max(0.0, float(s) - align_start_ch)))
+            for s in sample_chs
+        ]
         p_start, p_end = pts_2d[0], pts_2d[-1]
         dx_b, dy_b = p_end.x - p_start.x, p_end.y - p_start.y
         b_len = math.hypot(dx_b, dy_b)
@@ -2825,7 +2879,10 @@ class PlanDrawer:
                 epsg_code = f"EPSG:{align_res.epsg_code}"
 
         # Unified Spatial Text Collision Manager for Composite Sheet Plan View
-        collision_mgr = PlanTextCollisionManager(buffer_padding=0.25)
+        collision_mgr = PlanTextCollisionManager(
+            buffer_padding=0.25,
+            viewport_bounds=(origin_x + 2.0, plan_bot_y + 2.0, origin_x + draw_len_mm - 2.0, plan_top_y - 14.0),
+        )
 
         # ── 0. Render Topo Background Layer strictly from Shapefiles ──
         topo_src_to_use = topo_path or self._find_topo_source()
@@ -2853,7 +2910,7 @@ class PlanDrawer:
             )
 
         def _get_pos(ch: float) -> tuple[float, float, float]:
-            s = min(float(reconstructed_line.length), max(0.0, ch))
+            s = min(line_len_m, max(0.0, float(ch) - align_start_ch))
             pt = reconstructed_line.interpolate(s)
             u = (pt.x - p_start.x) * cos_t + (pt.y - p_start.y) * sin_t
             v = -(pt.x - p_start.x) * sin_t + (pt.y - p_start.y) * cos_t
@@ -2893,19 +2950,46 @@ class PlanDrawer:
         valid_curves.sort(key=lambda x: x[0])
 
         # ── 1. Render Piecewise Track Geometry (Tangents, Clothoid Spirals, Native CAD ARCs) ──
-        curr_ch = start_ch
-        for tptc, tpcc, ctpc, ctpt, rad, is_right_turn in valid_curves:
-            # 1. Straight Tangent Section (Single clean line without segmentation)
-            t_s = max(curr_ch, start_ch)
-            t_e = min(tptc, end_ch)
-            if t_s < t_e:
-                p_tan_s = _get_pos(t_s)[:2]
-                p_tan_e = _get_pos(t_e)[:2]
+        from modules.corridor_mode_config import PlanRenderingPolicy
+
+        render_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+
+        def _draw_tangent_or_curve_fallback(t_s_ch: float, t_e_ch: float) -> None:
+            if t_s_ch >= t_e_ch:
+                return
+            p_tan_s = _get_pos(t_s_ch)[:2]
+            p_tan_e = _get_pos(t_e_ch)[:2]
+            dx_c = p_tan_e[0] - p_tan_s[0]
+            dy_c = p_tan_e[1] - p_tan_s[1]
+            chord_len = math.hypot(dx_c, dy_c)
+            step_m = max(1.0, render_policy.chord_check_step_m)
+            n_check = max(3, int((t_e_ch - t_s_ch) / step_m) + 1)
+            check_chs = np.linspace(t_s_ch, t_e_ch, n_check)
+            pts_check = [_get_pos(float(c))[:2] for c in check_chs]
+            max_dev = 0.0
+            if chord_len > 1e-6:
+                for px_c, py_c in pts_check:
+                    dev = abs(dx_c * (py_c - p_tan_s[1]) - dy_c * (px_c - p_tan_s[0])) / chord_len
+                    if dev > max_dev:
+                        max_dev = dev
+            if max_dev > render_policy.chord_deviation_tol_mm and len(pts_check) >= 2:
+                msp.add_lwpolyline(
+                    pts_check,
+                    dxfattribs={"layer": "ALIGNMENT", "color": self.COL_RED, "lineweight": 35},
+                )
+            else:
                 msp.add_line(
                     p_tan_s,
                     p_tan_e,
                     dxfattribs={"layer": "ALIGNMENT", "color": self.COL_RED, "lineweight": 35},
                 )
+
+        curr_ch = start_ch
+        for tptc, tpcc, ctpc, ctpt, rad, is_right_turn in valid_curves:
+            # 1. Straight Tangent Section (falls back to KML polyline if alignment bends)
+            t_s = max(curr_ch, start_ch)
+            t_e = min(tptc, end_ch)
+            _draw_tangent_or_curve_fallback(t_s, t_e)
 
             # 2. Entry Transition Spiral 1 (TP-TC to TP-CC: Clothoid Spiral)
             tr1_s = max(start_ch, tptc)
@@ -2949,17 +3033,9 @@ class PlanDrawer:
 
             curr_ch = max(curr_ch, ctpt)
 
-        # Remaining straight section after last curve (Single clean line without segmentation)
+        # Remaining section after last curve (falls back to KML polyline if alignment bends)
         if curr_ch < end_ch:
-            t_s = max(curr_ch, start_ch)
-            t_e = end_ch
-            p_tan_s = _get_pos(t_s)[:2]
-            p_tan_e = _get_pos(t_e)[:2]
-            msp.add_line(
-                p_tan_s,
-                p_tan_e,
-                dxfattribs={"layer": "ALIGNMENT", "color": self.COL_RED, "lineweight": 35},
-            )
+            _draw_tangent_or_curve_fallback(max(curr_ch, start_ch), end_ch)
 
         # Station Ticks across alignment (every 100m and 1km)
         tick_interval = self.tick_interval_m if self.tick_interval_m > 0 else 100.0
@@ -2990,12 +3066,23 @@ class PlanDrawer:
             lbl_y = py + ((tick_len / 2.0) + 1.5) * ny
 
             rot_deg = math.degrees(perp) % 360.0
-            txt_h = 3.0
+            txt_h = render_policy.chainage_label_height_mm
             txt_w = self._calc_text_width(ch_label, text_height=txt_h)
 
             tick_poly = PlanTextCollisionManager.estimate_text_box(
                 lbl_x, lbl_y, text_w=txt_w, text_h=txt_h, rot_deg=rot_deg, align="MIDDLE_LEFT"
             )
+            attach_pt = MTextEntityAlignment.MIDDLE_LEFT
+            if render_policy.flip_out_of_bounds_labels and not collision_mgr._in_viewport(tick_poly):
+                opp_lbl_x = px - ((tick_len / 2.0) + 1.5) * nx
+                opp_lbl_y = py - ((tick_len / 2.0) + 1.5) * ny
+                opp_poly = PlanTextCollisionManager.estimate_text_box(
+                    opp_lbl_x, opp_lbl_y, text_w=txt_w, text_h=txt_h, rot_deg=rot_deg, align="MIDDLE_RIGHT"
+                )
+                if collision_mgr._in_viewport(opp_poly):
+                    lbl_x, lbl_y = opp_lbl_x, opp_lbl_y
+                    tick_poly = opp_poly
+                    attach_pt = MTextEntityAlignment.MIDDLE_RIGHT
             collision_mgr.register_box(tick_poly)
 
             add_masked_mtext(
@@ -3007,7 +3094,7 @@ class PlanDrawer:
                 layer="CHAINAGE_TEXT",
                 color=self.COL_RED,
                 style="ESP_STYLE",
-                attachment_point=MTextEntityAlignment.MIDDLE_LEFT,
+                attachment_point=attach_pt,
                 bg_scale=1.05,
             )
 
@@ -3015,8 +3102,8 @@ class PlanDrawer:
 
         vip_df = self._resolve_vip_df(vip_df, valign_res)
 
-        # Draw Railway Boundary (Right-Of-Way)
-        if self.config.get("railway_boundary", {}).get("enabled", True):
+        # Draw Railway Boundary (Right-Of-Way) only when explicitly enabled
+        if self.config.get("railway_boundary", {}).get("enabled", False):
             self._draw_railway_boundary(
                 msp=msp,
                 get_pos_fn=_get_pos,
@@ -3091,7 +3178,20 @@ class PlanDrawer:
 
 
 
-        # Curve Summary Table (Bottom of Plan View Panel)
+        track_pts_paper = [transform_comp(pt.x, pt.y) for pt in pts_2d]
+        table_ctx: dict[str, Any] = {
+            "track_pts": track_pts_paper,
+            "occupied_boxes": [],
+            "plan_bounds": (
+                origin_x + 5.0,
+                plan_bot_y + 4.0,
+                origin_x + draw_len_mm - 5.0,
+                plan_top_y - 16.0,
+            ),
+            "collision_mgr": collision_mgr,
+        }
+
+        # Curve Summary Table (placed in clearest Plan View zone)
         sheet_curve_df = self._filter_curves_for_sheet(ip_df, start_ch, end_ch)
         curve_table_w = 0.0
         if not sheet_curve_df.empty:
@@ -3104,9 +3204,10 @@ class PlanDrawer:
                 anno_scale=1.0,
                 start_ch=start_ch,
                 end_ch=end_ch,
+                table_ctx=table_ctx,
             )
 
-        # Gradient Summary Table (Bottom of Plan View Panel)
+        # Gradient Summary Table (placed in clearest Plan View zone)
         grad_table_w = 0.0
         if vip_df is not None and not vip_df.empty:
             grad_table_w = sum([14.0, 22.0, 22.0, 18.0, 22.0, 18.0, 18.0, 20.0])
@@ -3119,9 +3220,10 @@ class PlanDrawer:
                 anno_scale=1.0,
                 start_ch=start_ch,
                 end_ch=end_ch,
+                table_ctx=table_ctx,
             )
 
-        # Bridge & Structure Summary Table (Bottom of Plan View Panel)
+        # Bridge & Structure Summary Table (placed in clearest Plan View zone)
         if bridge_df is not None and not bridge_df.empty:
             x_br = origin_x + 15.0
             if not sheet_curve_df.empty:
@@ -3136,6 +3238,7 @@ class PlanDrawer:
                 anno_scale=1.0,
                 start_ch=start_ch,
                 end_ch=end_ch,
+                table_ctx=table_ctx,
             )
 
         # Plan View Header (Station direction arrows, Underlined PLAN title, and North Arrow)
@@ -3150,6 +3253,8 @@ class PlanDrawer:
             to_station=to_st,
             theta=theta,
         )
+        return transform_comp
+        return transform_comp
 
     def _extract_kml_boundary_lines(self, kml_path: Path, epsg_code: str = "EPSG:32643") -> list[LineString]:
         """Extract boundary / ROW polylines directly from KML/KMZ survey."""
@@ -3621,13 +3726,11 @@ class PlanDrawer:
         drawn_from_kml = False
         kml_boundary_lines: list[LineString] = []
         if use_kml and coord_transform_fn is not None:
-            # Locate KML/KMZ source
+            # Locate KML/KMZ source (explicit inputs only — no hardcoded fallback files)
             kml_candidates = [
                 kml_source,
                 self.config.get("paths", {}).get("kml_path"),
                 self.config.get("paths", {}).get("topomap_kml_path"),
-                _PROJECT_ROOT / "kanti_egra_updated.kmz",
-                _PROJECT_ROOT.parent / "kanti_egra_updated.kmz",
             ]
             kml_p: Optional[Path] = None
             for c in kml_candidates:
@@ -3709,7 +3812,7 @@ class PlanDrawer:
                                     collision_mgr=collision_mgr,
                                 )
 
-        if not drawn_from_kml:
+        if not drawn_from_kml and bool(bound_cfg.get("allow_earthwork_fallback", False)):
             ew = Earthwork(self.config)
             p_df = getattr(valign_res, "profile_dataframe", None) if valign_res is not None else None
             bound_left_pts, bound_right_pts, transitions = ew.generate_stepped_boundary_geometry(
@@ -5453,6 +5556,76 @@ class PlanDrawer:
             return ip_df.iloc[0:0].copy()
         return ip_df.loc[kept_indices].copy()
 
+    def _find_clear_table_position(
+        self,
+        table_w: float,
+        table_h: float,
+        default_x: float,
+        default_y: float,
+        table_ctx: Optional[dict[str, Any]] = None,
+    ) -> tuple[float, float]:
+        """Choose a Plan View table anchor that avoids the track polyline and previously placed tables."""
+        if not table_ctx:
+            return default_x, default_y
+
+        plan_bounds = table_ctx.get("plan_bounds")
+        if not plan_bounds:
+            return default_x, default_y
+
+        x_min, y_min, x_max, y_max = plan_bounds
+        track_pts: list[tuple[float, float]] = table_ctx.get("track_pts") or []
+        occupied_boxes: list[tuple[float, float, float, float]] = table_ctx.setdefault("occupied_boxes", [])
+        collision_mgr: Optional[PlanTextCollisionManager] = table_ctx.get("collision_mgr")
+
+        max_cx = max(x_min, x_max - table_w)
+        max_cy = max(y_min, y_max - table_h)
+
+        cand_xs: list[float] = [x_min, min(max(default_x, x_min), max_cx), max_cx]
+        step_x = max(40.0, table_w * 0.35)
+        cx_cur = x_min + step_x
+        while cx_cur < max_cx:
+            cand_xs.append(cx_cur)
+            cx_cur += step_x
+
+        cand_ys: list[float] = [y_min, max_cy]
+        if max_cy > y_min + 20.0:
+            cand_ys.append(y_min + (max_cy - y_min) * 0.5)
+
+        best_score: Optional[tuple[int, int, float]] = None
+        best_pos = (min(max(default_x, x_min), max_cx), min(max(default_y, y_min), max_cy))
+
+        pad_tbl = 6.0
+        pad_trk = 14.0
+        for cy in cand_ys:
+            for cx in cand_xs:
+                bx0, by0, bx1, by1 = cx, cy, cx + table_w, cy + table_h
+                tbl_hits = 0
+                for ox0, oy0, ox1, oy1 in occupied_boxes:
+                    if not (bx1 + pad_tbl <= ox0 or bx0 >= ox1 + pad_tbl or by1 + pad_tbl <= oy0 or by0 >= oy1 + pad_tbl):
+                        tbl_hits += 1
+
+                trk_hits = 0
+                for tx, ty in track_pts:
+                    if (bx0 - pad_trk) <= tx <= (bx1 + pad_trk) and (by0 - pad_trk) <= ty <= (by1 + pad_trk):
+                        trk_hits += 1
+
+                dist = math.hypot(cx - default_x, cy - default_y)
+                score = (tbl_hits, trk_hits, dist)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_pos = (cx, cy)
+
+        bx, by = best_pos
+        occupied_boxes.append((bx, by, bx + table_w, by + table_h))
+        if collision_mgr is not None:
+            collision_mgr.register_box(Polygon([
+                (bx - 2.0, by - 2.0),
+                (bx + table_w + 2.0, by - 2.0),
+                (bx + table_w + 2.0, by + table_h + 2.0),
+                (bx - 2.0, by + table_h + 2.0),
+            ]))
+        return bx, by
+
     def _draw_curve_table(
         self,
         msp: Any,
@@ -5462,6 +5635,7 @@ class PlanDrawer:
         anno_scale: float,
         start_ch: Optional[float] = None,
         end_ch: Optional[float] = None,
+        table_ctx: Optional[dict[str, Any]] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Curve Details Table on the sheet.
 
@@ -5533,8 +5707,24 @@ class PlanDrawer:
 
         title_h = 7.0 * anno_scale
         header_h = 11.0 * anno_scale
-        row_h = 6.0 * anno_scale
+        row_h = (4.5 if len(valid_rows) > 12 else 6.0) * anno_scale
+        if table_ctx and "plan_bounds" in table_ctx:
+            from modules.corridor_mode_config import PlanRenderingPolicy
+
+            br_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+            _, pb_y0, _, pb_y1 = table_ctx["plan_bounds"]
+            max_table_h = max(30.0, br_policy.bridge_table_max_height_ratio * (pb_y1 - pb_y0))
+            if title_h + header_h + len(valid_rows) * row_h > max_table_h and valid_rows:
+                title_h = min(title_h, 5.5 * anno_scale)
+                header_h = min(header_h, 8.5 * anno_scale)
+                avail_rows_h = max(12.0, max_table_h - title_h - header_h)
+                row_h = max(
+                    br_policy.bridge_table_min_row_height_mm * anno_scale,
+                    min(row_h, avail_rows_h / len(valid_rows)),
+                )
         total_h = title_h + header_h + (len(valid_rows) * row_h)
+
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
 
         # 1. Outer Box Border
         msp.add_lwpolyline(
@@ -5691,6 +5881,7 @@ class PlanDrawer:
         anno_scale: float,
         start_ch: float = 0.0,
         end_ch: float = 1e9,
+        table_ctx: Optional[dict[str, Any]] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Gradient Details Table on the sheet.
 
@@ -5790,6 +5981,8 @@ class PlanDrawer:
         header_h = 11.0 * anno_scale
         row_h = 6.0 * anno_scale
         total_h = title_h + header_h + (len(valid_spans) * row_h)
+
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
 
         # 1. Outer Box Border
         msp.add_lwpolyline(
@@ -5920,6 +6113,7 @@ class PlanDrawer:
         anno_scale: float,
         start_ch: float = 0.0,
         end_ch: float = 1e9,
+        table_ctx: Optional[dict[str, Any]] = None,
     ) -> None:
         """Render the official Indian Railways Proposed Bridge & Structure Details Table on the sheet.
 
@@ -6032,8 +6226,24 @@ class PlanDrawer:
 
         title_h = 7.0 * anno_scale
         header_h = 11.0 * anno_scale
-        row_h = 6.0 * anno_scale
+        row_h = (4.5 if len(valid_rows) > 12 else 6.0) * anno_scale
+        if table_ctx and "plan_bounds" in table_ctx:
+            from modules.corridor_mode_config import PlanRenderingPolicy
+
+            br_policy = PlanRenderingPolicy.from_config(self.config, template=getattr(self, "template", None))
+            _, pb_y0, _, pb_y1 = table_ctx["plan_bounds"]
+            max_table_h = max(30.0, br_policy.bridge_table_max_height_ratio * (pb_y1 - pb_y0))
+            if title_h + header_h + len(valid_rows) * row_h > max_table_h and valid_rows:
+                title_h = min(title_h, 5.5 * anno_scale)
+                header_h = min(header_h, 8.5 * anno_scale)
+                avail_rows_h = max(12.0, max_table_h - title_h - header_h)
+                row_h = max(
+                    br_policy.bridge_table_min_row_height_mm * anno_scale,
+                    min(row_h, avail_rows_h / len(valid_rows)),
+                )
         total_h = title_h + header_h + (len(valid_rows) * row_h)
+
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
 
         # 1. Outer Box Border
         msp.add_lwpolyline(

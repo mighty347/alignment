@@ -250,6 +250,7 @@ class AlignmentCurveCalculator:
         curve_specs: Optional[Dict[int, Dict[str, Any]]] = None,
         start_chainage_m: float = 0.0,
         epsg: Optional[int] = None,
+        auto_clamp_to_headroom: bool = False,
     ) -> CalculatedAlignment:
         """Calculate horizontal alignment elements from traverse control points [P_start, PI_1, ..., P_end]."""
         if len(control_points) < 2:
@@ -268,6 +269,7 @@ class AlignmentCurveCalculator:
         solved_curves: List[RDSOHorizontalCurve] = []
         critical_stations: List[Dict[str, Any]] = []
         tangent_points: List[TangentPointStation] = []
+        warnings: List[str] = []
 
         # If only 2 points, pure tangent line (Deflection Δ = 0)
         if len(control_points) == 2:
@@ -382,10 +384,12 @@ class AlignmentCurveCalculator:
                 bound_transition=True,
             )
 
-            if not has_explicit_curve and headroom > 0.0 and solved_curve.tangent_length_m > headroom:
+            if (not has_explicit_curve or auto_clamp_to_headroom) and headroom > 0.0 and solved_curve.tangent_length_m > headroom:
                 tan_half = max(math.tan(abs(delta_rad) / 2.0), 1e-6)
                 target_t = headroom * self.fallback_tangent_headroom_ratio
-                for _ in range(3):
+                orig_r = solved_curve.radius_m
+                orig_t = solved_curve.tangent_length_m
+                for _ in range(5):
                     if solved_curve.tangent_length_m <= headroom:
                         break
                     est_r = (target_t - (solved_curve.transition_length_m / 2.0)) / tan_half
@@ -408,6 +412,11 @@ class AlignmentCurveCalculator:
                         radius_m=r_fallback,
                         speed_kmh=speed_kmh,
                         bound_transition=True,
+                    )
+                if has_explicit_curve and solved_curve.radius_m < orig_r:
+                    warnings.append(
+                        f"Curve {curve_id}: R={orig_r:.1f}m (T={orig_t:.2f}m) exceeded leg headroom ({headroom:.2f}m); "
+                        f"auto-clamped to R={solved_curve.radius_m:.1f}m (T={solved_curve.tangent_length_m:.2f}m)."
                     )
 
             t_len = solved_curve.tangent_length_m
@@ -685,6 +694,7 @@ class AlignmentCurveCalculator:
                 1 for e in elements if e.element_type in (AlignmentSegmentType.TRANSITION_ENTRY, AlignmentSegmentType.TRANSITION_EXIT)
             ),
             "arcs_count": sum(1 for e in elements if e.element_type == AlignmentSegmentType.CIRCULAR_ARC),
+            "warnings": warnings,
         }
 
         logger.info(

@@ -283,9 +283,14 @@ class VerticalAlignment:
                 pfl_col in df_profile.columns
                 and df_profile[pfl_col].notna().sum() > 0
             )
+            pfl_denom = (
+                int(df_profile["elevation_m"].notna().sum())
+                if "elevation_m" in df_profile.columns and df_profile["elevation_m"].notna().sum() > 0
+                else len(df_profile)
+            )
             pfl_coverage = (
-                df_profile[pfl_col].notna().sum() / len(df_profile)
-                if pfl_col in df_profile.columns and len(df_profile) > 0 else 0.0
+                df_profile[pfl_col].notna().sum() / pfl_denom
+                if pfl_col in df_profile.columns and pfl_denom > 0 else 0.0
             )
             # Direct survey mode is reserved for a substantially complete PFL
             # schedule. Sparse survey stamps must not disable the design logic.
@@ -687,13 +692,24 @@ class VerticalAlignment:
             if diff_key and diff_key in df_survey.columns:
                 df_new["diff_rail_level_m"] = pd.to_numeric(df_survey[diff_key], errors="coerce").values
 
+            # Drop non-level rows (e.g. ROW-only points) so NaN gaps do not dilute PFL coverage or plot as 0.0
+            _level_cols = [
+                "elevation_m",
+                "formation_level_m",
+                "proposed_rail_level_m",
+                "existing_formation_level_m",
+                "existing_rail_level_m",
+            ]
+            df_new = df_new.dropna(subset=_level_cols, how="all").reset_index(drop=True)
+
             # Carry over spatial coordinates if available
-            if "easting_m" in df_profile.columns and "northing_m" in df_profile.columns:
+            if "easting_m" in df_profile.columns and "northing_m" in df_profile.columns and not df_new.empty:
                 ch_old = df_profile["chainage_m"].values
                 df_new["easting_m"] = np.interp(df_new["chainage_m"].values, ch_old, df_profile["easting_m"].values)
                 df_new["northing_m"] = np.interp(df_new["chainage_m"].values, ch_old, df_profile["northing_m"].values)
 
-            df_profile = df_new
+            if not df_new.empty:
+                df_profile = df_new
         else:
             df_left = df_profile[["chainage_m"]].copy()
             df_left["chainage_m"] = pd.to_numeric(df_left["chainage_m"], errors="coerce").astype(float)

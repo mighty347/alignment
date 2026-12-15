@@ -4631,12 +4631,14 @@ class PlanDrawer:
         base_x = best_t_pos[0] + (0.5 * anno_scale) * up_x
         base_y = best_t_pos[1] + (0.5 * anno_scale) * up_y
 
-        if 90.0 < r_deg < 270.0:
+        if 115.0 < r_deg < 245.0:
             text_rot = (r_deg + 180.0) % 360.0
             eff_up_x, eff_up_y = -up_x, -up_y
-            anchor_x, anchor_y = best_p_end[0], best_p_end[1]
-            exg_align = MTextEntityAlignment.BOTTOM_LEFT
-            prop_align = MTextEntityAlignment.TOP_LEFT
+            # Anchor at track-side start (base) with RIGHT alignment so flipped text
+            # still grows outward away from the track, never back into the alignment.
+            anchor_x, anchor_y = base_x, base_y
+            exg_align = MTextEntityAlignment.BOTTOM_RIGHT
+            prop_align = MTextEntityAlignment.TOP_RIGHT
         else:
             text_rot = float(r_deg)
             eff_up_x, eff_up_y = up_x, up_y
@@ -4862,6 +4864,10 @@ class PlanDrawer:
 
             # 2. Dynamic Collision Avoidance Solver (Multi-Tier & Both Sides):
             sh_len = max(self._calc_text_width(line, text_height=2.2 * anno_scale) for line in callout_lines)
+            if is_brownfield:
+                # TrueType Arial MTEXT in AutoCAD is ~25% wider than simplex.shx estimate;
+                # scale up so the leader stem covers the full text and border/collision checks are accurate.
+                sh_len = sh_len * 1.25 + 2.0 * anno_scale
             callout_text_h = (2.3 * len(callout_lines) + (0.9 * max(0, len(callout_lines) - 1))) * anno_scale
             candidate_offsets = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0]
 

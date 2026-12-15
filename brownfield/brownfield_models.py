@@ -82,10 +82,7 @@ class BrownfieldCompositeGenerateRequest(GeometryBandStyles):
         json_schema_extra={
             "example": {
                 "version_id": "20d5f3c0-1111-4222-8333-444455556666",
-                "chainage_interval_m": 20.0,
-                "generate_complete_profile": False,
-                "generate_sheet_drawings": True,
-                "export_pdf": False,
+                "template_id": "11111111-2222-4333-8444-555555555555",
             }
         },
     )

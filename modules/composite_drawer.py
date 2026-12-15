@@ -117,7 +117,9 @@ class CompositeDrawer:
                 self.template = raw_tpl
             elif LSectionSheetTemplate is not None and isinstance(raw_tpl, dict):
                 try:
-                    self.template = LSectionSheetTemplate.model_validate(raw_tpl)
+                    self.template = LSectionSheetTemplate.model_validate(
+                        raw_tpl, context={"fit_bands_on_render": config.get("project", {}).get("mode") == "brownfield"},
+                    )
                 except Exception as tpl_err:
                     self.logger.warning("Failed to validate LSectionSheetTemplate: %s", tpl_err)
             else:
@@ -518,10 +520,19 @@ class CompositeDrawer:
                 label_width = 80.0
                 margin_sheet = 10.0
                 sidebar_gap = 10.0
-                row_height = float(self.config.get("drawing", {}).get("row_height_mm", 18.0))
                 margin_bot = 12.0
                 margin_mid = float(self.config.get("drawing", {}).get("margin_mid_mm", 55.0))
                 margin_top = 10.0
+
+                active_bands = self.esp_drawer.resolve_active_bands(
+                    chainages=ch_c,
+                    egl=egl_c,
+                    fl=fl_c,
+                    vip_df=vip_c,
+                    ip_df=ip_c,
+                    profile_df=sheet_prof_df,
+                )
+                data_band_h = sum(float(band.get("height_mm", self.esp_drawer.row_height)) for band in active_bands)
 
                 if self.template:
                     sheet_width = float(self.template.sheet_width_mm)
@@ -536,17 +547,6 @@ class CompositeDrawer:
                     sidebar_x0 = max(sheet_width - sidebar_width - margin_sheet, origin_x + draw_len_mm + sidebar_gap)
                     sidebar_x1 = sidebar_x0 + sidebar_width
                     sheet_width = sidebar_x1 + margin_sheet
-
-                    resolved_bands = self.esp_drawer.resolve_active_bands(
-                        chainages=ch_c,
-                        egl=egl_c,
-                        fl=fl_c,
-                        vip_df=vip_c,
-                        ip_df=ip_c,
-                        profile_df=sheet_prof_df,
-                    )
-                    num_data_rows = len(resolved_bands)
-                    data_band_h = sum(float(b.get("height_mm", row_height)) for b in resolved_bands)
 
                     # Template viewports use top-down paper mm; convert to DXF bottom-up mm.
                     pv_bot_y = sheet_height - (float(pv.y) + float(pv.h))
@@ -604,9 +604,6 @@ class CompositeDrawer:
                     sidebar_x0 = origin_x + draw_len_mm + sidebar_gap
                     sidebar_x1 = sidebar_x0 + sidebar_width
                     sheet_width = sidebar_x1 + margin_sheet
-
-                    num_data_rows = len(getattr(self.lsection_drawer, "band_names", []))
-                    data_band_h = float(getattr(self.lsection_drawer, "total_bands_height_mm", 0.0))
                     profile_area_h = float(self.config.get("drawing", {}).get("profile_area_height_mm", 120.0))
 
                     data_origin_y = margin_bot + data_band_h        # 192.0 mm
@@ -663,6 +660,7 @@ class CompositeDrawer:
                     bridge_df=bridge_df,
                     align_res=align_res,
                     template=self.template,
+                    active_bands=active_bands,
                 )
 
                 # Determine alignment EPSG CRS

@@ -1777,6 +1777,10 @@ class ESPDrawer:
             )
             txt.set_placement((x, row_center_y), align=TextEntityAlignment.MIDDLE_CENTER)
 
+    @staticmethod
+    def _is_existing_track(row: dict[str, Any]) -> bool:
+        return "EX" in str(row.get("track_type", "")).upper()
+
     # -------------------------------------------------------------------------
     # Row 0 — VERTICAL GEOMETRY
     # -------------------------------------------------------------------------
@@ -1815,7 +1819,7 @@ class ESPDrawer:
         if raw is not None:
             segments = []
             for row in raw:
-                existing = "EX" in str(row.get("track_type", "")).upper()
+                existing = self._is_existing_track(row)
                 if track_type != "ALL" and existing != (track_type == "EXISTING"):
                     continue
                 start, end = float(row["start_chainage_m"]), float(row["end_chainage_m"])
@@ -1957,6 +1961,7 @@ class ESPDrawer:
         style: CurveBandStyle = CurveBandStyle.RDSO_TRANSITION,
         row_height: Optional[float] = None,
         track_type: str = "ALL",
+        color: Optional[int] = None,
     ) -> None:
         """Render the canvas curve diagrams and their annotations at paper scale."""
         rh = row_height if row_height is not None else self.row_height
@@ -1967,13 +1972,13 @@ class ESPDrawer:
         if style == CurveBandStyle.FULL_CIRCULAR and orientation in ("upward", "downward"):
             baseline = bottom + padding if orientation == "upward" else row_top_y - padding
         right = origin_x + draw_length_mm
-        line_attrs = {"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
+        line_attrs = {"layer": "HGEOM", "color": self.COL_RED if color is None else color, "lineweight": 18}
 
         curves = []
         source = self.config.get("curve_band_segments")
         rows = source if source is not None else ([] if ip_df is None else ip_df.to_dict("records"))
         for row in rows:
-            existing = "EX" in str(row.get("track_type", "")).upper()
+            existing = self._is_existing_track(row)
             if track_type != "ALL" and existing != (track_type == "EXISTING"):
                 continue
             radius = float(row.get("radius_m", 0.0))
@@ -2029,7 +2034,7 @@ class ESPDrawer:
 
             self._draw_curve_band_variant(
                 msp, style, stations, (origin_x, right), (bottom, row_top_y), baseline, is_lhs,
-                curve_number, row, radius, total, transition, center_length,
+                curve_number, row, radius, total, transition, center_length, line_attrs,
             )
         tangent(cursor, right)
 
@@ -2048,6 +2053,7 @@ class ESPDrawer:
         total: float,
         transition: float,
         center_length: float,
+        attrs: dict[str, Any],
     ) -> None:
         x0, x1, x2, x3 = stations
         x1 = min(max(x0, x1), x3)
@@ -2061,7 +2067,6 @@ class ESPDrawer:
         visible_start, visible_end = max(left, x0), min(right, x3)
         width = visible_end - visible_start
         box_bottom, box_top = bottom + min(height * 0.15, 1.5), top - min(height * 0.15, 1.5)
-        attrs = {"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
 
         def line(a: float, ya: float, b: float, yb: float, weight: int = 18) -> None:
             start, end = max(left, a), min(right, b)
@@ -2311,14 +2316,21 @@ class ESPDrawer:
 
         exg_grad_path_str = self.config.get("paths", {}).get("existing_gradient_excel_path")
         has_exg_grad_file = bool(exg_grad_path_str and Path(exg_grad_path_str).exists())
-        saved_curves = bool(self.config.get("curve_band_segments"))
+        saved_curves = self.config.get("curve_band_segments") or []
         saved_gradients = self.config.get("gradient_band_segments") or []
-        saved_existing_gradients = any("EX" in str(row.get("track_type", "")).upper() for row in saved_gradients)
+        saved_existing_gradients = any(self._is_existing_track(row) for row in saved_gradients)
+        brownfield = self.config.get("project", {}).get("mode") == "brownfield"
+        split_band_ids: set[str] = set()
+        if brownfield:
+            if saved_existing_gradients:
+                split_band_ids.add("vgeom")
+            if any(self._is_existing_track(row) for row in saved_curves):
+                split_band_ids.add("hgeom")
 
         candidate_bands: list[dict[str, Any]] = [
             {"id": "vgeom", "label": "VERTICAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": bool(saved_gradients) or (vip_df is not None and not vip_df.empty) or _has_valid_data(fl)},
             {"id": "exg_vgeom", "label": "EXISTING VERTICAL GEOMETRY", "color": self.COL_BLACK, "is_geom": True, "available": saved_existing_gradients or has_exg_grad_file or _has_valid_data(efl) or _has_valid_data(erl)},
-            {"id": "hgeom", "label": "HORIZONTAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": saved_curves or (ip_df is not None and not ip_df.empty)},
+            {"id": "hgeom", "label": "HORIZONTAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": bool(saved_curves) or (ip_df is not None and not ip_df.empty)},
             {"id": "cut_fill", "label": "PRO. BANK/CUTTING (THROUGH) PROP. DN MAIN", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(cf)},
             {"id": "diff_prl_erl", "label": "DIF. BETWEEN PROP. DN MAIN (THROUGH) RAIL LEVEL & EXG. UP MAIN RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(diff)},
             {"id": "prl", "label": "PROPOSED RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(prl)},
@@ -2329,23 +2341,27 @@ class ESPDrawer:
             {"id": "chainage", "label": "CHAINAGE", "color": self.COL_BLACK, "is_geom": False, "available": len(chainages) > 0},
         ]
 
-        def _resolve_band_id(k_str: str, lbl_str: str) -> str:
+        def _resolve_band_id(k_str: str, lbl_str: str, source_type: Optional[str] = None) -> str:
             s = f"{k_str} {lbl_str}".lower()
+            existing = any(x in s for x in ("exg", "ex.", "exist"))
+            binding = self._normalize_band_key(source_type or "")
+            if binding in ("horizontal_curve", "horizontal_alignment"):
+                return "hgeom"
+            if binding == "gradient":
+                return "exg_vgeom" if existing else "vgeom"
             if any(x in s for x in ["diff", "dif."]):
                 return "diff_prl_erl"
             if any(x in s for x in ["cut", "bank", "fill"]):
                 return "cut_fill"
             if any(x in s for x in ["grad", "vgeom", "vert"]):
-                if any(x in s for x in ["exg", "ex.", "exist"]):
-                    return "exg_vgeom"
-                return "vgeom"
+                return "exg_vgeom" if existing else "vgeom"
             if any(x in s for x in ["prop", "pro."]) and "rail" in s:
                 return "prl"
             if any(x in s for x in ["prop", "pro."]) and "formation" in s:
                 return "pfl"
-            if any(x in s for x in ["exg", "ex.", "exist"]) and "rail" in s:
+            if existing and "rail" in s:
                 return "erl"
-            if any(x in s for x in ["exg", "ex.", "exist"]) and "formation" in s:
+            if existing and "formation" in s:
                 return "efl"
             if any(x in s for x in ["ground", "egl", "ngl", "line-1", "pro. dn line"]):
                 return "egl"
@@ -2375,7 +2391,7 @@ class ESPDrawer:
                 continue
             key = str(band.get("key") or band.get("id") or band.get("field_name") or "")
             label = str(band.get("label") or band.get("title") or band.get("name") or "")
-            band_id = _resolve_band_id(key, label)
+            band_id = _resolve_band_id(key, label, band.get("sourceType") or band.get("source_type"))
             if band_id not in ("hgeom", "vgeom", "exg_vgeom"):
                 continue
             style = BandRenderStyle.model_validate(band).render_style
@@ -2426,7 +2442,7 @@ class ESPDrawer:
             ]
             for band in available:
                 _set_geometry_style(band)
-            return available
+            return self._split_brownfield_geometry_bands(available, split_band_ids)
 
         cand_dict = {b["id"]: b for b in candidate_bands}
         ordered_bands: list[dict[str, Any]] = []
@@ -2437,14 +2453,20 @@ class ESPDrawer:
             k = getattr(t_band, "key", "").lower().replace("-", "_").replace(" ", "_")
             lbl = getattr(t_band, "label", None) or getattr(t_band, "title", None) or k
             h_mm = getattr(t_band, "height_mm", None) or getattr(t_band, "heightMm", None)
-            mapped_id = _resolve_band_id(k, lbl)
+            mapped_id = _resolve_band_id(k, lbl, getattr(t_band, "source_type", None))
             track_type = str(getattr(t_band, "track_type", "") or "").strip().upper()
+            if brownfield and mapped_id == "hgeom" and not track_type:
+                name = f"{k} {lbl}".lower()
+                if any(marker in name for marker in ("existing", "exg", "ex.")):
+                    track_type = "EXISTING"
             if mapped_id in ("vgeom", "exg_vgeom") and track_type in ("EXISTING", "PROPOSED"):
                 mapped_id = "exg_vgeom" if track_type == "EXISTING" else "vgeom"
             if mapped_id in cand_dict:
                 b_info = dict(cand_dict[mapped_id])
                 if track_type in ("ALL", "EXISTING", "PROPOSED"):
                     b_info["track_type"] = track_type
+                if brownfield and mapped_id == "hgeom" and track_type == "EXISTING":
+                    b_info["color"] = self.COL_BLACK
                 if lbl:
                     b_info["label"] = lbl
                 if h_mm and float(h_mm) > 0:
@@ -2465,7 +2487,37 @@ class ESPDrawer:
                         "available": True,
                         "height_mm": float(h_mm) if (h_mm and float(h_mm) > 0) else self.row_height,
                     })
-        return ordered_bands
+        return self._split_brownfield_geometry_bands(ordered_bands, split_band_ids)
+
+    def _split_brownfield_geometry_bands(
+        self, bands: list[dict[str, Any]], split_band_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        if not split_band_ids:
+            return bands
+
+        expanded = []
+        existing_band_ids = {
+            "vgeom" if band["id"] == "exg_vgeom" else band["id"]
+            for band in bands
+            if band["id"] == "exg_vgeom" or band.get("track_type") == "EXISTING"
+        }
+        for band in bands:
+            band_id = band["id"]
+            if band_id not in split_band_ids or band.get("track_type", "ALL") != "ALL":
+                expanded.append(band)
+                continue
+
+            geometry = "HORIZONTAL GEOMETRY" if band_id == "hgeom" else "VERTICAL GEOMETRY"
+            expanded.append({**band, "label": f"PROPOSED {geometry}", "track_type": "PROPOSED"})
+            if band_id not in existing_band_ids:
+                expanded.append({
+                    **band,
+                    "id": "exg_vgeom" if band_id == "vgeom" else band_id,
+                    "label": f"EXISTING {geometry}",
+                    "track_type": "EXISTING",
+                    "color": self.COL_BLACK,
+                })
+        return expanded
 
     # -------------------------------------------------------------------------
     def _resolve_existing_vip_df(
@@ -2531,20 +2583,22 @@ class ESPDrawer:
         ip_df: Optional[pd.DataFrame] = None,
         start_ch: float = 0.0,
         profile_df: Optional[pd.DataFrame] = None,
+        active_bands: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         """Draw L-Section data bands dynamically based on available data."""
         rh = self.row_height
         chainages, egl, fl, prl, cf, efl, erl, diff = self._prepare_band_arrays(
             chainages, egl, fl, profile_df=profile_df
         )
-        active_bands = self.resolve_active_bands(
-            chainages=chainages,
-            egl=egl,
-            fl=fl,
-            vip_df=vip_df,
-            ip_df=ip_df,
-            profile_df=profile_df,
-        )
+        if active_bands is None:
+            active_bands = self.resolve_active_bands(
+                chainages=chainages,
+                egl=egl,
+                fl=fl,
+                vip_df=vip_df,
+                ip_df=ip_df,
+                profile_df=profile_df,
+            )
 
         num_rows = len(active_bands)
         if num_rows == 0:
@@ -2645,6 +2699,7 @@ class ESPDrawer:
                     style=band.get("render_style", CurveBandStyle.RDSO_TRANSITION),
                     row_height=row_h_cur,
                     track_type=band.get("track_type", "ALL"),
+                    color=band.get("color"),
                 )
             elif b_id == "cut_fill":
                 max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))

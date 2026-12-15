@@ -276,21 +276,21 @@ def _fetch_template(repo: GreenfieldDBRepository, template_id: Optional[str]) ->
                 row = cur.fetchone()
                 if not row:
                     return None
-                return LSectionSheetTemplate(
-                    id=row[0],
-                    name=row[1],
-                    corridorType=row[2],
-                    paper=row[3],
-                    sheetWidthMm=float(row[4]),
-                    sheetHeightMm=float(row[5]),
-                    sidebarWidthMm=float(row[6]),
-                    planViewport=row[7],
-                    profileViewport=row[8],
-                    dataBands=row[9],
-                    sidebar=row[10],
-                    isPublic=bool(row[11]),
-                    isDefault=bool(row[12]),
-                )
+                return LSectionSheetTemplate.model_validate({
+                    "id": row[0],
+                    "name": row[1],
+                    "corridorType": row[2],
+                    "paper": row[3],
+                    "sheetWidthMm": row[4],
+                    "sheetHeightMm": row[5],
+                    "sidebarWidthMm": row[6],
+                    "planViewport": row[7],
+                    "profileViewport": row[8],
+                    "dataBands": row[9],
+                    "sidebar": row[10],
+                    "isPublic": bool(row[11]),
+                    "isDefault": bool(row[12]),
+                }, context={"fit_bands_on_render": True})
     except Exception as exc:
         logger.warning("Failed to fetch brownfield template '%s': %s", template_id, exc)
         return None
@@ -318,7 +318,9 @@ def _execute_brownfield_composite_job(
         active_template = payload.template
         if active_template and isinstance(active_template, dict):
             from template_models import LSectionSheetTemplate
-            active_template = LSectionSheetTemplate.model_validate(active_template)
+            active_template = LSectionSheetTemplate.model_validate(
+                active_template, context={"fit_bands_on_render": True},
+            )
         if not active_template:
             active_template = _fetch_template(repo, payload.template_id)
 

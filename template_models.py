@@ -188,6 +188,7 @@ class DataBandItem(BandRenderStyle):
     label: str = Field(..., description="Human-readable title drawn in the left header label column")
     height_mm: float = Field(18.0, alias="heightMm", description="Row height in paper mm (standard 18mm or 24mm)")
     enabled: bool = Field(True, description="Whether this band is actively rendered on the sheet")
+    source_type: Optional[str] = Field(None, alias="sourceType")
     track_type: Optional[str] = Field(None, alias="trackType")
 
     @field_validator("height_mm")
@@ -280,7 +281,7 @@ class LSectionSheetTemplate(GeometryBandStyles):
         return float(v)
 
     @model_validator(mode="after")
-    def validate_layout_consistency(self) -> LSectionSheetTemplate:
+    def validate_layout_consistency(self, info: ValidationInfo) -> LSectionSheetTemplate:
         """Validate that viewports and sidebar fit within sheet dimensions."""
         if self.sidebar_width_mm >= self.sheet_width_mm:
             raise ValueError(
@@ -324,7 +325,11 @@ class LSectionSheetTemplate(GeometryBandStyles):
             )
 
         total_bands_h = self.calculate_total_bands_height_mm()
-        if total_bands_h > 0 and (profile_bottom + total_bands_h) > self.sheet_height_mm:
+        if (
+            total_bands_h > 0
+            and profile_bottom + total_bands_h > self.sheet_height_mm
+            and not (info.context or {}).get("fit_bands_on_render")
+        ):
             raise ValueError(
                 f"profile_viewport + enabled data_bands ({profile_bottom + total_bands_h} mm) "
                 f"exceeds sheet height ({self.sheet_height_mm} mm)"

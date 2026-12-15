@@ -421,6 +421,7 @@ class LSectionDrawer:
         bridge_df: Optional[Any] = None,
         align_res: Optional[Any] = None,
         template: Optional[Any] = None,
+        active_bands: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         """Render the Profile & Data Bands onto the bottom section of a shared composite DXF sheet."""
         from modules.esp_drawer import ESPDrawer
@@ -461,6 +462,7 @@ class LSectionDrawer:
             ip_df=ip_df,
             start_ch=start_ch,
             profile_df=profile_df,
+            active_bands=active_bands,
         )
 
     def _render_lsection_sheet(

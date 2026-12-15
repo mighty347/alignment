@@ -3302,6 +3302,7 @@ class PlanDrawer:
                 end_ch=end_ch,
                 anno_scale=1.0,
                 collision_mgr=collision_mgr,
+                profile_df=getattr(valign_res, "profile_dataframe", None),
             )
 
         # Draw Station Centerline Flags (rendered when station schedule is available)
@@ -5536,6 +5537,7 @@ class PlanDrawer:
         anno_scale: float,
         side_mult: float = -1.0,
         collision_mgr: Optional[PlanTextCollisionManager] = None,
+        profile_df: Optional[pd.DataFrame] = None,
     ) -> None:
         """Render standard Indian Railways gradient change callouts (PVI/VIP flags & slope arms) in Plan View.
 
@@ -5584,6 +5586,22 @@ class PlanDrawer:
             ratio = int(round(100.0 / abs(g_pct)))
             direction = "R" if g_pct > 0 else "F"
             return g_pct, f"1 IN {ratio} {direction}"
+
+        pfl_chs: Optional[np.ndarray] = None
+        pfl_vals: Optional[np.ndarray] = None
+        if (
+            profile_df is not None
+            and not profile_df.empty
+            and "chainage_m" in profile_df.columns
+            and "formation_level_m" in profile_df.columns
+        ):
+            c_arr = pd.to_numeric(profile_df["chainage_m"], errors="coerce").to_numpy(dtype=float)
+            f_arr = pd.to_numeric(profile_df["formation_level_m"], errors="coerce").to_numpy(dtype=float)
+            valid_f = np.isfinite(c_arr) & np.isfinite(f_arr)
+            if np.any(valid_f):
+                order_f = np.argsort(c_arr[valid_f])
+                pfl_chs = c_arr[valid_f][order_f]
+                pfl_vals = f_arr[valid_f][order_f]
 
         for idx, vip in enumerate(vips):
             ch_pvi = vip["chainage_m"]
@@ -5653,8 +5671,9 @@ class PlanDrawer:
             s_up_x = -math.sin(stem_rad)
             s_up_y = math.cos(stem_rad)
 
+            fl_pvi_disp = float(np.interp(ch_pvi, pfl_chs, pfl_vals)) if (pfl_chs is not None and pfl_vals is not None) else fl_pvi
             txt_ch = f"CH: {ch_pvi:.1f}m"
-            txt_fl = f"F.L = {fl_pvi:.3f}m."
+            txt_fl = f"F.L = {fl_pvi_disp:.3f}m."
 
             # Midpoint of the stem line
             mx = (apex_x + end_stem_x) / 2.0

@@ -2016,6 +2016,10 @@ class ESPDrawer:
         row_height: Optional[float] = None,
         color: Optional[int] = None,
         track_type: str = "PROPOSED",
+        chainages: Optional[np.ndarray] = None,
+        fl_vals: Optional[np.ndarray] = None,
+        efl_vals: Optional[np.ndarray] = None,
+        profile_df: Optional[pd.DataFrame] = None,
     ) -> None:
         """Draw the canvas gradient symbols at paper scale."""
         rh = float(row_height) if row_height is not None and row_height > 0 else self.row_height
@@ -2058,6 +2062,26 @@ class ESPDrawer:
         if not segments:
             return
 
+        def _lookup_formation_level(ch_m: float, fallback: float) -> float:
+            is_exg = str(track_type or "").strip().upper() == "EXISTING"
+            ch_arr: Optional[np.ndarray] = None
+            lvl_arr: Optional[np.ndarray] = None
+            col_name = "existing_formation_level_m" if is_exg else "formation_level_m"
+            if profile_df is not None and not profile_df.empty and "chainage_m" in profile_df.columns and col_name in profile_df.columns:
+                ch_arr = pd.to_numeric(profile_df["chainage_m"], errors="coerce").to_numpy(dtype=float)
+                lvl_arr = pd.to_numeric(profile_df[col_name], errors="coerce").to_numpy(dtype=float)
+            elif chainages is not None:
+                cand = efl_vals if is_exg else fl_vals
+                if cand is not None and len(cand) == len(chainages):
+                    ch_arr = np.asarray(chainages, dtype=float)
+                    lvl_arr = np.asarray(cand, dtype=float)
+            if ch_arr is not None and lvl_arr is not None and len(ch_arr) > 0:
+                valid = np.isfinite(ch_arr) & np.isfinite(lvl_arr)
+                if np.any(valid):
+                    order = np.argsort(ch_arr[valid])
+                    return float(np.interp(ch_m, ch_arr[valid][order], lvl_arr[valid][order]))
+            return fallback
+
         is_sheet = style == GradientBandStyle.RDSO_PDF
         is_diamond = style == GradientBandStyle.RDSO_SLOPE
         has_dividers = not (is_sheet or is_diamond)
@@ -2080,7 +2104,8 @@ class ESPDrawer:
                                      dxfattribs={**line_attrs, "color": self.COL_GREY, "lineweight": 13})
                         boundaries.add(ch)
                 if full_start >= origin_x and width >= 5.0:
-                    text(f"CH {start:.0f} FL {rl0:.3f}", max(origin_x + 6.5, full_start + 3.0),
+                    disp_fl = _lookup_formation_level(start, rl0)
+                    text(f"CH {start:.0f} FL {disp_fl:.3f}", max(origin_x + 6.5, full_start + 3.0),
                          bottom + 1.0, rh - 2.0, size=1.35, rotation=90, align=TextEntityAlignment.LEFT)
 
             elevation_change = rl1 - rl0
@@ -2131,7 +2156,7 @@ class ESPDrawer:
         visible_nodes: list[tuple[float, float]] = []
         for ch, rl in sorted(nodes, key=lambda node: node[0]):
             if start_ch - 0.01 <= ch <= end_ch + 0.01 and (not visible_nodes or ch - visible_nodes[-1][0] > 0.05):
-                visible_nodes.append((ch, rl))
+                visible_nodes.append((ch, _lookup_formation_level(ch, rl)))
         previous = -math.inf
         for index, (ch, rl) in enumerate(visible_nodes):
             x = self._ch_to_x(ch, origin_x, start_ch=start_ch)
@@ -2927,6 +2952,10 @@ class ESPDrawer:
                     row_height=row_h_cur,
                     color=band.get("color"),
                     track_type=band.get("track_type") or ("EXISTING" if b_id == "exg_vgeom" else "PROPOSED"),
+                    chainages=chainages,
+                    fl_vals=fl,
+                    efl_vals=efl,
+                    profile_df=profile_df,
                 )
             elif b_id in ("hgeom", "exg_hgeom"):
                 self._draw_horizontal_geometry_row(

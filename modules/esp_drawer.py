@@ -58,6 +58,7 @@ from ezdxf.enums import TextEntityAlignment
 
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
+from modules.bridge_callout_formatter import format_brownfield_bridge_lines
 from modules.vertical_alignment import VAlignResult
 from modules.earthwork import Earthwork, EarthworkResult
 from template_models import BandRenderStyle, CurveBandStyle, GeometryBandStyles, GradientBandStyle
@@ -1267,7 +1268,8 @@ class ESPDrawer:
         ip_df: Optional[pd.DataFrame] = None,
     ) -> None:
         """Render 60° slanted notation leader lines (Bridges, Culverts, Curve Transitions) matching Indian Railways standards."""
-        callout_items: list[tuple[float, str, bool]] = []
+        is_brownfield = str(self.config.get("project", {}).get("mode", "")).strip().lower() == "brownfield"
+        callout_items: list[tuple[float, str, bool, Optional[tuple[str, str]]]] = []
 
         if bridge_df is not None and hasattr(bridge_df, "empty") and not bridge_df.empty:
             for _, br_row in bridge_df.iterrows():
@@ -1339,19 +1341,41 @@ class ESPDrawer:
 
                 is_exg = "EXG" in config_class.upper() or "EXISTING" in config_class.upper()
 
-                # Format Callout Text
-                if br_no.upper().startswith("LC") or "LC" in config_class.upper():
-                    txt_callout = f"PRO. {br_no} ({span_str if span_str else 'LC'}) AT CH.:{ch:.2f}M"
-                elif config_class.upper() in ["RUB", "ROB"]:
-                    span_part = f"{span_str} " if span_str else ""
-                    type_part = f"{br_type} " if br_type else ""
-                    txt_callout = f"PRO. {br_no} OF {span_part}{type_part}({config_class.upper()}) AT CH.:{ch:.2f}M".replace("  ", " ")
+                if is_brownfield:
+                    exg_span_str = ""
+                    for key in ["existing span", "existing_span", "exg.span", "exg_span"]:
+                        if key in row_dict:
+                            exg_span_str = str(row_dict[key]).strip()
+                            break
+                    exg_type_str = ""
+                    for key in ["existing type", "existing_type", "exg. type", "exg_type"]:
+                        if key in row_dict:
+                            exg_type_str = str(row_dict[key]).strip()
+                            break
+                    exg_line, prop_line = format_brownfield_bridge_lines(
+                        row_dict=row_dict,
+                        ch_m=ch,
+                        br_no=br_no,
+                        br_type=br_type,
+                        exg_span=exg_span_str,
+                        prop_span=span_str,
+                        exg_type=exg_type_str,
+                    )
+                    callout_items.append((ch, exg_line, True, (exg_line, prop_line)))
                 else:
-                    span_part = f"{span_str} " if span_str else ""
-                    type_part = f"{br_type}" if br_type else "CULVERT"
-                    txt_callout = f"PRO. {br_no} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
+                    # Format Callout Text
+                    if br_no.upper().startswith("LC") or "LC" in config_class.upper():
+                        txt_callout = f"PRO. {br_no} ({span_str if span_str else 'LC'}) AT CH.:{ch:.2f}M"
+                    elif config_class.upper() in ["RUB", "ROB"]:
+                        span_part = f"{span_str} " if span_str else ""
+                        type_part = f"{br_type} " if br_type else ""
+                        txt_callout = f"PRO. {br_no} OF {span_part}{type_part}({config_class.upper()}) AT CH.:{ch:.2f}M".replace("  ", " ")
+                    else:
+                        span_part = f"{span_str} " if span_str else ""
+                        type_part = f"{br_type}" if br_type else "CULVERT"
+                        txt_callout = f"PRO. {br_no} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
 
-                callout_items.append((ch, txt_callout, is_exg))
+                    callout_items.append((ch, txt_callout, is_exg, None))
 
         elif topo_res is not None and hasattr(topo_res, "structures") and topo_res.structures:
             for s in topo_res.structures:
@@ -1361,7 +1385,7 @@ class ESPDrawer:
                 if not s_name.startswith("PRO.") and not s_name.startswith("EXG."):
                     s_name = f"{prefix}{s_name}"
                 txt_callout = f"{s_name} AT CH.:{s.chainage_m:.2f}M"
-                callout_items.append((s.chainage_m, txt_callout, is_exg))
+                callout_items.append((s.chainage_m, txt_callout, is_exg, None))
 
 
         if ip_df is not None and not ip_df.empty:
@@ -1373,30 +1397,30 @@ class ESPDrawer:
                 ctpt = float(row.get("ctpt_chainage_m", 0.0))
 
                 if tptc > 0:
-                    callout_items.append((tptc, f"C NO.-{c_num:02d} TPTC-1 AT CH.:{tptc:.3f}M", False))
+                    callout_items.append((tptc, f"C NO.-{c_num:02d} TPTC-1 AT CH.:{tptc:.3f}M", False, None))
                 if tpcc > 0 and abs(tpcc - tptc) > 3.0:
-                    callout_items.append((tpcc, f"C NO.-{c_num:02d} TPCC-1 AT CH.:{tpcc:.3f}M", False))
+                    callout_items.append((tpcc, f"C NO.-{c_num:02d} TPCC-1 AT CH.:{tpcc:.3f}M", False, None))
                 if ctpc > 0 and abs(ctpc - tpcc) > 3.0:
-                    callout_items.append((ctpc, f"C NO.-{c_num:02d} TPCC-2 AT CH.:{ctpc:.3f}M", False))
+                    callout_items.append((ctpc, f"C NO.-{c_num:02d} TPCC-2 AT CH.:{ctpc:.3f}M", False, None))
                 if ctpt > 0 and abs(ctpt - ctpc) > 3.0:
-                    callout_items.append((ctpt, f"C NO.-{c_num:02d} TPTC-2 AT CH.:{ctpt:.3f}M", False))
+                    callout_items.append((ctpt, f"C NO.-{c_num:02d} TPTC-2 AT CH.:{ctpt:.3f}M", False, None))
 
         callout_items.sort(key=lambda item: item[0])
-        unique_callouts: list[tuple[float, str, bool]] = []
-        for ch, label_text, is_exg in callout_items:
+        unique_callouts: list[tuple[float, str, bool, Optional[tuple[str, str]]]] = []
+        for ch, label_text, is_exg, dual_lines in callout_items:
             is_dup = False
-            for prev_ch, prev_lbl, _ in unique_callouts:
+            for prev_ch, prev_lbl, _, _ in unique_callouts:
                 if abs(ch - prev_ch) < 0.5 and label_text == prev_lbl:
                     is_dup = True
                     break
             if not is_dup:
-                unique_callouts.append((ch, label_text, is_exg))
+                unique_callouts.append((ch, label_text, is_exg, dual_lines))
 
         last_drawn_cx = -999.0
         stagger_toggle = False
 
         end_ch = start_ch + (draw_length_mm / 1000.0) * self.h_scale
-        for ch, label_text, is_existing in unique_callouts:
+        for ch, label_text, is_existing, dual_lines in unique_callouts:
             if not (start_ch <= ch <= end_ch):
                 continue
             raw_cx = self._ch_to_x(ch, origin_x, start_ch=start_ch)
@@ -1422,12 +1446,18 @@ class ESPDrawer:
             start_along = 6.0 if stagger_toggle else 1.5
             text_h = 2.2
             char_w = text_h * 0.70  # Average character width for AutoCAD font
-            text_len = len(label_text) * char_w
+            if dual_lines is not None:
+                text_len = max(len(dual_lines[0]), len(dual_lines[1])) * char_w
+            else:
+                text_len = len(label_text) * char_w
             leader_len = start_along + text_len + 2.0
 
             angle_rad = math.radians(60)
             cos_60 = math.cos(angle_rad)
             sin_60 = math.sin(angle_rad)
+            max_rise_mm = float(self.config.get("drawing", {}).get("profile_callout_max_rise_mm", 38.0))
+            if max_rise_mm > 0.0 and leader_len * sin_60 > max_rise_mm:
+                leader_len = max(start_along + 8.0, max_rise_mm / sin_60)
 
             right_limit = origin_x + draw_length_mm - 2.0
             if cx + leader_len * cos_60 > right_limit and cx - leader_len * cos_60 >= origin_x + 2.0:
@@ -1437,36 +1467,52 @@ class ESPDrawer:
                 text_rot = 120.0
                 text_x = cx - start_along * cos_60 - 0.5 * sin_60
                 text_y = max_y + start_along * sin_60 - 0.5 * cos_60
+                below_x = cx - start_along * cos_60 + 0.5 * sin_60
+                below_y = max_y + start_along * sin_60 + 0.5 * cos_60
             else:
                 dx = leader_len * cos_60
                 dy = leader_len * sin_60
                 text_rot = 60.0
                 text_x = cx + start_along * cos_60 - 0.5 * sin_60
                 text_y = max_y + start_along * sin_60 + 0.5 * cos_60
+                below_x = cx + start_along * cos_60 + 0.5 * sin_60
+                below_y = max_y + start_along * sin_60 - 0.5 * cos_60
 
             end_x = cx + dx
             end_y = max_y + dy
 
             # 1. Drop line from PFL with internal dogleg step if shifted (exactly matching user diagram)
+            drop_col = self.COL_BLACK if dual_lines is not None else self.COL_RED
             if abs(cx - raw_cx) > 0.05:
                 y_jog = pfl_y + (max_y - pfl_y) * 0.50
-                msp.add_line((raw_cx, pfl_y), (raw_cx, y_jog), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
-                msp.add_line((raw_cx, y_jog), (cx, y_jog), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
-                msp.add_line((cx, y_jog), (cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
+                msp.add_line((raw_cx, pfl_y), (raw_cx, y_jog), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
+                msp.add_line((raw_cx, y_jog), (cx, y_jog), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
+                msp.add_line((cx, y_jog), (cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
             else:
-                msp.add_line((raw_cx, pfl_y), (raw_cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
+                msp.add_line((raw_cx, pfl_y), (raw_cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
 
             # 2. Slanted leader line starting directly from (cx, max_y)
-            msp.add_line((cx, max_y), (end_x, end_y), dxfattribs={"layer": "PROFILE_VIP", "color": self.COL_RED, "lineweight": 13})
+            msp.add_line((cx, max_y), (end_x, end_y), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
 
-            text_color = self.COL_WHITE if is_existing else self.COL_RED
-            text_layer = "DATA_BLACK" if is_existing else "DATA_RED"
+            if dual_lines is not None:
+                exg_txt, prop_txt = dual_lines
+                msp.add_text(
+                    exg_txt,
+                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": "DATA_BLACK", "style": "ESP_STYLE", "color": self.COL_BLACK},
+                ).set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
+                msp.add_text(
+                    prop_txt,
+                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": "DATA_RED", "style": "ESP_STYLE", "color": self.COL_RED},
+                ).set_placement((below_x, below_y), align=TextEntityAlignment.TOP_LEFT)
+            else:
+                text_color = self.COL_WHITE if is_existing else self.COL_RED
+                text_layer = "DATA_BLACK" if is_existing else "DATA_RED"
 
-            txt_call = msp.add_text(
-                label_text,
-                dxfattribs={"height": text_h, "rotation": text_rot, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
-            )
-            txt_call.set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
+                txt_call = msp.add_text(
+                    label_text,
+                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
+                )
+                txt_call.set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
 
 
 
@@ -1957,6 +2003,7 @@ class ESPDrawer:
         style: CurveBandStyle = CurveBandStyle.RDSO_TRANSITION,
         row_height: Optional[float] = None,
         track_type: str = "ALL",
+        color: Optional[int] = None,
     ) -> None:
         """Render the canvas curve diagrams and their annotations at paper scale."""
         rh = row_height if row_height is not None else self.row_height
@@ -1967,7 +2014,9 @@ class ESPDrawer:
         if style == CurveBandStyle.FULL_CIRCULAR and orientation in ("upward", "downward"):
             baseline = bottom + padding if orientation == "upward" else row_top_y - padding
         right = origin_x + draw_length_mm
-        line_attrs = {"layer": "HGEOM", "color": self.COL_RED, "lineweight": 18}
+        draw_col = color if color is not None else (self.COL_BLACK if track_type == "EXISTING" else self.COL_RED)
+        layer_name = "DATA_BLACK" if draw_col == self.COL_BLACK else "HGEOM"
+        line_attrs = {"layer": layer_name, "color": draw_col, "lineweight": 18}
 
         curves = []
         source = self.config.get("curve_band_segments")
@@ -2311,7 +2360,9 @@ class ESPDrawer:
 
         exg_grad_path_str = self.config.get("paths", {}).get("existing_gradient_excel_path")
         has_exg_grad_file = bool(exg_grad_path_str and Path(exg_grad_path_str).exists())
-        saved_curves = bool(self.config.get("curve_band_segments"))
+        saved_curves_list = self.config.get("curve_band_segments") or []
+        saved_curves = bool(saved_curves_list)
+        saved_existing_curves = any("EX" in str(row.get("track_type", "")).upper() for row in saved_curves_list)
         saved_gradients = self.config.get("gradient_band_segments") or []
         saved_existing_gradients = any("EX" in str(row.get("track_type", "")).upper() for row in saved_gradients)
 
@@ -2319,6 +2370,7 @@ class ESPDrawer:
             {"id": "vgeom", "label": "VERTICAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": bool(saved_gradients) or (vip_df is not None and not vip_df.empty) or _has_valid_data(fl)},
             {"id": "exg_vgeom", "label": "EXISTING VERTICAL GEOMETRY", "color": self.COL_BLACK, "is_geom": True, "available": saved_existing_gradients or has_exg_grad_file or _has_valid_data(efl) or _has_valid_data(erl)},
             {"id": "hgeom", "label": "HORIZONTAL GEOMETRY", "color": self.COL_RED, "is_geom": True, "available": saved_curves or (ip_df is not None and not ip_df.empty)},
+            {"id": "exg_hgeom", "label": "EXISTING HORIZONTAL GEOMETRY", "color": self.COL_BLACK, "is_geom": True, "available": saved_existing_curves or saved_curves or (ip_df is not None and not ip_df.empty)},
             {"id": "cut_fill", "label": "PRO. BANK/CUTTING (THROUGH) PROP. DN MAIN", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(cf)},
             {"id": "diff_prl_erl", "label": "DIF. BETWEEN PROP. DN MAIN (THROUGH) RAIL LEVEL & EXG. UP MAIN RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(diff)},
             {"id": "prl", "label": "PROPOSED RAIL LEVEL", "color": self.COL_RED, "is_geom": False, "available": _has_valid_data(prl)},
@@ -2330,6 +2382,11 @@ class ESPDrawer:
         ]
 
         def _resolve_band_id(k_str: str, lbl_str: str) -> str:
+            k_norm = self._normalize_band_key(k_str)
+            if k_norm == "evgeom" or k_norm.startswith("evgeom_"):
+                return "exg_vgeom"
+            if k_norm == "ehgeom" or k_norm.startswith("ehgeom_"):
+                return "exg_hgeom"
             s = f"{k_str} {lbl_str}".lower()
             if any(x in s for x in ["diff", "dif."]):
                 return "diff_prl_erl"
@@ -2352,11 +2409,14 @@ class ESPDrawer:
             if any(x in s for x in ["chainage", "ch."]):
                 return "chainage"
             if any(x in s for x in ["curve", "hgeom", "horiz"]):
+                if any(x in s for x in ["exg", "ex.", "exist"]):
+                    return "exg_hgeom"
                 return "hgeom"
             key_defaults = {
                 "vgeom": "vgeom", "gradient": "vgeom", "vertical_geometry": "vgeom", "gradient_and_vertical_curves": "vgeom",
-                "exg_vgeom": "exg_vgeom", "existing_gradient": "exg_vgeom", "exg_gradient": "exg_vgeom", "existing_vertical_geometry": "exg_vgeom",
+                "evgeom": "exg_vgeom", "exg_vgeom": "exg_vgeom", "existing_gradient": "exg_vgeom", "exg_gradient": "exg_vgeom", "existing_vertical_geometry": "exg_vgeom",
                 "hgeom": "hgeom", "horizontal_curve": "hgeom", "horizontal_curves": "hgeom", "horizontal_geometry": "hgeom",
+                "ehgeom": "exg_hgeom", "exg_hgeom": "exg_hgeom", "existing_curve": "exg_hgeom", "exg_curve": "exg_hgeom", "existing_horizontal_geometry": "exg_hgeom",
                 "cut_fill": "cut_fill", "cutting_filling": "cut_fill",
                 "diff_prl_erl": "diff_prl_erl",
                 "prl": "prl", "proposed_rail_level": "prl",
@@ -2376,7 +2436,7 @@ class ESPDrawer:
             key = str(band.get("key") or band.get("id") or band.get("field_name") or "")
             label = str(band.get("label") or band.get("title") or band.get("name") or "")
             band_id = _resolve_band_id(key, label)
-            if band_id not in ("hgeom", "vgeom", "exg_vgeom"):
+            if band_id not in ("hgeom", "exg_hgeom", "vgeom", "exg_vgeom"):
                 continue
             style = BandRenderStyle.model_validate(band).render_style
             if style:
@@ -2385,7 +2445,7 @@ class ESPDrawer:
             configured_type_styles[band_id] = None if band_id in configured_type_styles else style
 
         def _set_geometry_style(band: dict[str, Any], template_band: Any = None, previous_gradient: bool = False) -> None:
-            if band["id"] == "hgeom":
+            if band["id"] in ("hgeom", "exg_hgeom"):
                 field, style_type = "curve_style", CurveBandStyle
             elif band["id"] in ("vgeom", "exg_vgeom"):
                 field, style_type = "gradient_style", GradientBandStyle
@@ -2422,7 +2482,9 @@ class ESPDrawer:
         if self.template is None:
             available = [
                 band for band in candidate_bands
-                if band["available"] and (band["id"] != "exg_vgeom" or has_exg_grad_file)
+                if band["available"]
+                and (band["id"] != "exg_vgeom" or has_exg_grad_file)
+                and (band["id"] != "exg_hgeom" or saved_existing_curves)
             ]
             for band in available:
                 _set_geometry_style(band)
@@ -2438,9 +2500,13 @@ class ESPDrawer:
             lbl = getattr(t_band, "label", None) or getattr(t_band, "title", None) or k
             h_mm = getattr(t_band, "height_mm", None) or getattr(t_band, "heightMm", None)
             mapped_id = _resolve_band_id(k, lbl)
+            if mapped_id not in cand_dict and getattr(t_band, "source_type", None):
+                mapped_id = _resolve_band_id(str(t_band.source_type), lbl)
             track_type = str(getattr(t_band, "track_type", "") or "").strip().upper()
             if mapped_id in ("vgeom", "exg_vgeom") and track_type in ("EXISTING", "PROPOSED"):
                 mapped_id = "exg_vgeom" if track_type == "EXISTING" else "vgeom"
+            elif mapped_id in ("hgeom", "exg_hgeom") and track_type in ("EXISTING", "PROPOSED"):
+                mapped_id = "exg_hgeom" if track_type == "EXISTING" else "hgeom"
             if mapped_id in cand_dict:
                 b_info = dict(cand_dict[mapped_id])
                 if track_type in ("ALL", "EXISTING", "PROPOSED"):
@@ -2639,12 +2705,13 @@ class ESPDrawer:
                     color=band.get("color"),
                     track_type=band.get("track_type") or ("EXISTING" if b_id == "exg_vgeom" else "PROPOSED"),
                 )
-            elif b_id == "hgeom":
+            elif b_id in ("hgeom", "exg_hgeom"):
                 self._draw_horizontal_geometry_row(
                     msp, ip_df, origin_x, row_top_y, draw_length_mm=draw_length_mm, start_ch=start_ch, max_y=max_y,
                     style=band.get("render_style", CurveBandStyle.RDSO_TRANSITION),
                     row_height=row_h_cur,
-                    track_type=band.get("track_type", "ALL"),
+                    track_type=band.get("track_type") or ("EXISTING" if b_id == "exg_hgeom" else "ALL"),
+                    color=band.get("color"),
                 )
             elif b_id == "cut_fill":
                 max_text_h = float(self.config.get("drawing", {}).get("text_height_data_mm", 2.5))

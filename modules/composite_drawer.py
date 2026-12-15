@@ -583,7 +583,7 @@ class CompositeDrawer:
                     required_prof_h = (grid_top_elev - datum_elev) * y_scale_mm_per_m
                     profile_top_y = max(profile_origin_y + float(pv.h), profile_origin_y + required_prof_h)
 
-                    plan_bot_y = max(profile_top_y + margin_mid, plv_bot_y)
+                    plan_bot_y = profile_top_y + max(margin_mid, 38.0)
                     plan_top_y = min(sheet_height - margin_top, plv_top_y)
                     min_plan_h = max(float(plv.h), float(self.config.get("drawing", {}).get("min_plan_height_mm", 120.0)))
                     if (plan_top_y - plan_bot_y) < min_plan_h:
@@ -605,17 +605,28 @@ class CompositeDrawer:
                     sidebar_x1 = sidebar_x0 + sidebar_width
                     sheet_width = sidebar_x1 + margin_sheet
 
-                    num_data_rows = len(getattr(self.lsection_drawer, "band_names", []))
-                    data_band_h = float(getattr(self.lsection_drawer, "total_bands_height_mm", 0.0))
+                    resolved_bands = self.esp_drawer.resolve_active_bands(
+                        chainages=ch_c,
+                        egl=egl_c,
+                        fl=fl_c,
+                        vip_df=vip_c,
+                        ip_df=ip_c,
+                        profile_df=sheet_prof_df,
+                    )
+                    num_data_rows = len(resolved_bands)
+                    data_band_h = sum(float(b.get("height_mm", 22.0)) for b in resolved_bands)
                     profile_area_h = float(self.config.get("drawing", {}).get("profile_area_height_mm", 120.0))
 
-                    data_origin_y = margin_bot + data_band_h        # 192.0 mm
-                    profile_origin_y = data_origin_y                # 192.0 mm
-                    profile_top_y = profile_origin_y + profile_area_h  # 310.0 mm
-                    plan_bot_y = profile_top_y + margin_mid        # 325.0 mm
-                    plan_top_y = sheet_height - margin_top          # 825.0 mm
-                    plan_area_h = plan_top_y - plan_bot_y           # 500.0 mm
-                    plan_origin_y = (plan_bot_y + plan_top_y) / 2.0  # 575.0 mm
+                    data_origin_y = margin_bot + data_band_h
+                    profile_origin_y = data_origin_y
+                    profile_top_y = profile_origin_y + profile_area_h
+                    plan_bot_y = profile_top_y + max(margin_mid, 38.0)
+                    min_plan_h = float(self.config.get("drawing", {}).get("min_plan_height_mm", 120.0))
+                    if (sheet_height - margin_top - plan_bot_y) < min_plan_h:
+                        sheet_height = plan_bot_y + min_plan_h + margin_top
+                    plan_top_y = sheet_height - margin_top
+                    plan_area_h = plan_top_y - plan_bot_y
+                    plan_origin_y = (plan_bot_y + plan_top_y) / 2.0
 
                 doc.header["$LIMMIN"] = (0.0, 0.0)
                 doc.header["$LIMMAX"] = (sheet_width, sheet_height)

@@ -394,6 +394,9 @@ def _build_bridges_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
         "Proposed Span",
         "Bridge Type",
         "Configuration",
+        "Existing KM",
+        "Existing Span",
+        "Existing Type",
         "Bridge Detail",
         "Status",
         "Bed Level",
@@ -456,6 +459,9 @@ def _build_bridges_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
             "Proposed Span": proposed_span,
             "Bridge Type": str(item.get("bridge_type_name") or item.get("bridge_type_code") or "").strip(),
             "Configuration": config_val.upper() if config_val else "PROPOSED",
+            "Existing KM": "",
+            "Existing Span": "",
+            "Existing Type": "",
             "Bridge Detail": bridge_detail,
             "Status": str(item.get("bridgeStatus") or "PROPOSED").strip(),
             "Bed Level": _safe_float(item.get("bedLevel")),
@@ -470,7 +476,44 @@ def _build_bridges_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
             "Metadata": item.get("metadataValues") or {},
         })
 
-    df = pd.DataFrame(records, columns=columns)
+    from modules.bridge_callout_formatter import format_railway_km_slash
+
+    merged_records: list[dict[str, Any]] = []
+    by_br_no: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        br_key = rec["Bridge No"].strip().upper()
+        if not br_key:
+            merged_records.append(rec)
+        else:
+            by_br_no.setdefault(br_key, []).append(rec)
+
+    for br_key, group in by_br_no.items():
+        exg_rows = [r for r in group if "EX" in str(r.get("Status", "")).upper()]
+        prop_rows = [r for r in group if "EX" not in str(r.get("Status", "")).upper()]
+        if prop_rows and exg_rows:
+            base = dict(prop_rows[0])
+            exg = exg_rows[0]
+            exg_ch = exg.get("Chainage")
+            if exg_ch is not None and not (isinstance(exg_ch, float) and np.isnan(exg_ch)):
+                base["Existing KM"] = format_railway_km_slash(float(exg_ch))
+            base["Existing Span"] = exg.get("Proposed Span") or ""
+            base["Existing Type"] = exg.get("Bridge Type") or ""
+            for lvl_col in ("Bed Level", "HFL", "Rail Level", "Formation Level", "Road Level"):
+                if base.get(lvl_col) is None and exg.get(lvl_col) is not None:
+                    base[lvl_col] = exg[lvl_col]
+            merged_records.append(base)
+        elif exg_rows and not prop_rows:
+            base = dict(exg_rows[0])
+            exg_ch = base.get("Chainage")
+            if exg_ch is not None and not (isinstance(exg_ch, float) and np.isnan(exg_ch)):
+                base["Existing KM"] = format_railway_km_slash(float(exg_ch))
+            base["Existing Span"] = base.get("Proposed Span") or ""
+            base["Existing Type"] = base.get("Bridge Type") or ""
+            merged_records.append(base)
+        else:
+            merged_records.append(prop_rows[0])
+
+    df = pd.DataFrame(merged_records, columns=columns)
     df["_dedup_no"] = df["Bridge No"].astype(str).str.strip().str.upper()
     df["_dedup_ch"] = pd.to_numeric(df["Chainage"], errors="coerce").round(2)
     df = df.sort_values("Chainage", na_position="last").drop_duplicates(

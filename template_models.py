@@ -188,6 +188,7 @@ class DataBandItem(BandRenderStyle):
     label: str = Field(..., description="Human-readable title drawn in the left header label column")
     height_mm: float = Field(18.0, alias="heightMm", description="Row height in paper mm (standard 18mm or 24mm)")
     enabled: bool = Field(True, description="Whether this band is actively rendered on the sheet")
+    source_type: Optional[str] = Field(None, alias="sourceType")
     track_type: Optional[str] = Field(None, alias="trackType")
 
     @field_validator("height_mm")
@@ -324,11 +325,11 @@ class LSectionSheetTemplate(GeometryBandStyles):
             )
 
         total_bands_h = self.calculate_total_bands_height_mm()
-        if total_bands_h > 0 and (profile_bottom + total_bands_h) > self.sheet_height_mm:
-            raise ValueError(
-                f"profile_viewport + enabled data_bands ({profile_bottom + total_bands_h} mm) "
-                f"exceeds sheet height ({self.sheet_height_mm} mm)"
-            )
+        required_height_mm = profile_bottom + total_bands_h
+        if total_bands_h > 0 and required_height_mm > self.sheet_height_mm:
+            # Automatically expand sheet_height_mm to accommodate all enabled data bands;
+            # CompositeDrawer also expands sheet_height dynamically during DXF generation.
+            self.sheet_height_mm = float(required_height_mm)
 
         return self
 

@@ -325,15 +325,19 @@ class LSectionSheetTemplate(GeometryBandStyles):
             )
 
         total_bands_h = self.calculate_total_bands_height_mm()
+        required_height_mm = profile_bottom + total_bands_h
         if (
             total_bands_h > 0
-            and profile_bottom + total_bands_h > self.sheet_height_mm
+            and required_height_mm > self.sheet_height_mm
             and not (info.context or {}).get("fit_bands_on_render")
         ):
-            raise ValueError(
-                f"profile_viewport + enabled data_bands ({profile_bottom + total_bands_h} mm) "
-                f"exceeds sheet height ({self.sheet_height_mm} mm)"
-            )
+            if self.corridor_type.strip().lower() == "greenfield":
+                self.sheet_height_mm = required_height_mm
+            else:
+                raise ValueError(
+                    f"profile_viewport + enabled data_bands ({required_height_mm} mm) "
+                    f"exceeds sheet height ({self.sheet_height_mm} mm)"
+                )
 
         return self
 

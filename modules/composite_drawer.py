@@ -494,6 +494,7 @@ class CompositeDrawer:
 
             dxf_paths: list[Path] = []
             sheets_meta: list[dict[str, Any]] = []
+            brownfield = self.config.get("project", {}).get("mode") == "brownfield"
 
             def _render_composite_chunk(start_ch: float, end_ch: float, sheet_index: int, total_sheets: int, dxf_sheet_path: Path) -> dict[str, Any]:
                 mask = (profile_df["chainage_m"] >= start_ch - 0.01) & (profile_df["chainage_m"] <= end_ch + 0.01)
@@ -522,6 +523,7 @@ class CompositeDrawer:
                 sidebar_gap = 10.0
                 margin_bot = 12.0
                 margin_mid = float(self.config.get("drawing", {}).get("margin_mid_mm", 55.0))
+                plan_gap = margin_mid if brownfield else max(margin_mid, 38.0)
                 margin_top = 10.0
 
                 active_bands = self.esp_drawer.resolve_active_bands(
@@ -583,7 +585,9 @@ class CompositeDrawer:
                     required_prof_h = (grid_top_elev - datum_elev) * y_scale_mm_per_m
                     profile_top_y = max(profile_origin_y + float(pv.h), profile_origin_y + required_prof_h)
 
-                    plan_bot_y = max(profile_top_y + margin_mid, plv_bot_y)
+                    plan_bot_y = profile_top_y + plan_gap
+                    if brownfield:
+                        plan_bot_y = max(plan_bot_y, plv_bot_y)
                     plan_top_y = min(sheet_height - margin_top, plv_top_y)
                     min_plan_h = max(float(plv.h), float(self.config.get("drawing", {}).get("min_plan_height_mm", 120.0)))
                     if (plan_top_y - plan_bot_y) < min_plan_h:
@@ -606,13 +610,16 @@ class CompositeDrawer:
                     sheet_width = sidebar_x1 + margin_sheet
                     profile_area_h = float(self.config.get("drawing", {}).get("profile_area_height_mm", 120.0))
 
-                    data_origin_y = margin_bot + data_band_h        # 192.0 mm
-                    profile_origin_y = data_origin_y                # 192.0 mm
-                    profile_top_y = profile_origin_y + profile_area_h  # 310.0 mm
-                    plan_bot_y = profile_top_y + margin_mid        # 325.0 mm
-                    plan_top_y = sheet_height - margin_top          # 825.0 mm
-                    plan_area_h = plan_top_y - plan_bot_y           # 500.0 mm
-                    plan_origin_y = (plan_bot_y + plan_top_y) / 2.0  # 575.0 mm
+                    data_origin_y = margin_bot + data_band_h
+                    profile_origin_y = data_origin_y
+                    profile_top_y = profile_origin_y + profile_area_h
+                    plan_bot_y = profile_top_y + plan_gap
+                    if not brownfield:
+                        min_plan_h = float(self.config.get("drawing", {}).get("min_plan_height_mm", 120.0))
+                        sheet_height = max(sheet_height, plan_bot_y + min_plan_h + margin_top)
+                    plan_top_y = sheet_height - margin_top
+                    plan_area_h = plan_top_y - plan_bot_y
+                    plan_origin_y = (plan_bot_y + plan_top_y) / 2.0
 
                 doc.header["$LIMMIN"] = (0.0, 0.0)
                 doc.header["$LIMMAX"] = (sheet_width, sheet_height)

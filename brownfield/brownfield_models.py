@@ -78,6 +78,7 @@ class BrownfieldCompositeGenerateRequest(GeometryBandStyles):
     """Request payload to generate Brownfield Composite Plan & L-Section sheets from DB."""
 
     model_config = ConfigDict(
+        populate_by_name=True,
         extra="ignore",
         json_schema_extra={
             "example": {
@@ -101,7 +102,11 @@ class BrownfieldCompositeGenerateRequest(GeometryBandStyles):
     custom_bands: Optional[list[dict[str, Any]]] = Field(
         None, validation_alias=AliasChoices("custom_bands", "customBands"),
     )
-    template_id: Optional[str] = Field(None, validation_alias=AliasChoices("template_id", "templateId"))
+    template_id: Optional[str] = Field(
+        None,
+        validation_alias=AliasChoices("template_id", "templateId"),
+        description="Optional UUID of lsection_sheet_templates row to use for layout and data bands",
+    )
     template: Optional[Any] = Field(None, validation_alias=AliasChoices("template", "activeTemplate"))
 
 

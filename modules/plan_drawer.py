@@ -235,6 +235,7 @@ class PlanTextCollisionManager:
         allow_flip_side: bool = True,
         candidate_tiers: Optional[list[float]] = None,
         symmetric_around_leader: bool = False,
+        leader_slant_deg: float = 0.0,
     ) -> tuple[tuple[float, float], tuple[float, float], Polygon, float, float]:
         """Find a collision-free leader line end and text position along alignment.
 
@@ -263,60 +264,88 @@ class PlanTextCollisionManager:
         best_in_bounds: Optional[tuple[float, tuple[float, float], tuple[float, float], Polygon, float, float]] = None
         best_any: Optional[tuple[float, tuple[float, float], tuple[float, float], Polygon, float, float]] = None
 
-        for side in sides_to_try:
-            perp = heading + (side * math.pi / 2.0)
-            perp_dx, perp_dy = math.cos(perp), math.sin(perp)
-            r_deg = math.degrees(perp) % 360.0
-            r_rad = math.radians(r_deg)
-            t_up_x, t_up_y = -math.sin(r_rad), math.cos(r_rad)
+        slant_candidates = [leader_slant_deg]
+        if leader_slant_deg > 0.0:
+            for extra_deg in (60.0, 72.0, 82.0):
+                if extra_deg > leader_slant_deg:
+                    slant_candidates.append(extra_deg)
 
-            for offset_raw in candidate_tiers:
-                base_dist = (formation_clearance + offset_raw) * anno_scale
-                lead_len = base_dist + text_w
-                end_cand = (px + lead_len * perp_dx, py + lead_len * perp_dy)
+        pad_v = 5.0 if leader_slant_deg > 0.0 else 0.0
 
-                inner_x = px + base_dist * perp_dx
-                inner_y = py + base_dist * perp_dy
-                tx_cand = inner_x - (0.5 * anno_scale) * t_up_x
-                ty_cand = inner_y - (0.5 * anno_scale) * t_up_y
+        def _within_padded_viewport(poly: Polygon) -> bool:
+            if not self._in_viewport(poly):
+                return False
+            if pad_v > 0.0 and self.viewport_bounds is not None:
+                _, vy0, _, vy1 = self.viewport_bounds
+                _, miny, _, maxy = poly.bounds
+                return miny >= (vy0 + pad_v) and maxy <= (vy1 - pad_v)
+            return True
 
-                if symmetric_around_leader:
-                    half_h = (text_h / 2.0) + (0.65 * anno_scale)
-                    p1 = (inner_x + half_h * t_up_x, inner_y + half_h * t_up_y)
-                    p2 = (end_cand[0] + half_h * t_up_x, end_cand[1] + half_h * t_up_y)
-                    p3 = (end_cand[0] - half_h * t_up_x, end_cand[1] - half_h * t_up_y)
-                    p4 = (inner_x - half_h * t_up_x, inner_y - half_h * t_up_y)
-                else:
-                    p1 = (tx_cand, ty_cand)
-                    p2 = (tx_cand + text_w * math.cos(r_rad), ty_cand + text_w * math.sin(r_rad))
-                    p3 = (p2[0] - text_h * t_up_x, p2[1] - text_h * t_up_y)
-                    p4 = (p1[0] - text_h * t_up_x, p1[1] - text_h * t_up_y)
-                cand_poly = Polygon([p1, p2, p3, p4])
+        for slant_deg in slant_candidates:
+            slant_rad = math.radians(slant_deg)
+            for side in sides_to_try:
+                perp = heading + (side * math.pi / 2.0)
+                perp_dx, perp_dy = math.cos(perp), math.sin(perp)
+                arm_rad = perp - (side * slant_rad)
+                arm_dx, arm_dy = math.cos(arm_rad), math.sin(arm_rad)
+                r_deg = math.degrees(arm_rad) % 360.0
+                r_rad = math.radians(r_deg)
+                t_up_x, t_up_y = -math.sin(r_rad), math.cos(r_rad)
 
-                if self.is_clear(cand_poly):
-                    self.register_box(cand_poly)
-                    return end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side
+                for offset_raw in candidate_tiers:
+                    base_dist = (formation_clearance + offset_raw) * anno_scale
+                    inner_x = px + base_dist * perp_dx
+                    inner_y = py + base_dist * perp_dy
+                    end_cand = (inner_x + text_w * arm_dx, inner_y + text_w * arm_dy)
 
-                overlap_area = 0.0
-                for placed in self.placed_polygons:
-                    try:
-                        if cand_poly.intersects(placed):
-                            overlap_area += cand_poly.intersection(placed).area
-                    except Exception:
-                        pass
+                    tx_cand = inner_x - (0.5 * anno_scale) * t_up_x
+                    ty_cand = inner_y - (0.5 * anno_scale) * t_up_y
 
-                if self._in_viewport(cand_poly):
-                    if best_in_bounds is None or overlap_area < best_in_bounds[0]:
-                        best_in_bounds = (overlap_area, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
-                else:
-                    overshoot = 0.0
-                    if self.viewport_bounds is not None:
-                        vx0, vy0, vx1, vy1 = self.viewport_bounds
-                        minx, miny, maxx, maxy = cand_poly.bounds
-                        overshoot = max(0.0, vx0 - minx) + max(0.0, vy0 - miny) + max(0.0, maxx - vx1) + max(0.0, maxy - vy1)
-                    score = overshoot * 1000.0 + overlap_area
-                    if best_any is None or score < best_any[0]:
-                        best_any = (score, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+                    if symmetric_around_leader:
+                        half_h = (text_h / 2.0) + (0.65 * anno_scale)
+                        p1 = (inner_x + half_h * t_up_x, inner_y + half_h * t_up_y)
+                        p2 = (end_cand[0] + half_h * t_up_x, end_cand[1] + half_h * t_up_y)
+                        p3 = (end_cand[0] - half_h * t_up_x, end_cand[1] - half_h * t_up_y)
+                        p4 = (inner_x - half_h * t_up_x, inner_y - half_h * t_up_y)
+                    else:
+                        p1 = (tx_cand, ty_cand)
+                        p2 = (tx_cand + text_w * math.cos(r_rad), ty_cand + text_w * math.sin(r_rad))
+                        p3 = (p2[0] - text_h * t_up_x, p2[1] - text_h * t_up_y)
+                        p4 = (p1[0] - text_h * t_up_x, p1[1] - text_h * t_up_y)
+                    cand_poly = Polygon([p1, p2, p3, p4])
+
+                    if _within_padded_viewport(cand_poly) and self.is_clear(cand_poly):
+                        self.register_box(cand_poly)
+                        return end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side
+
+                    overlap_area = 0.0
+                    for placed in self.placed_polygons:
+                        try:
+                            if cand_poly.intersects(placed):
+                                overlap_area += cand_poly.intersection(placed).area
+                        except Exception:
+                            pass
+
+                    if _within_padded_viewport(cand_poly):
+                        if best_in_bounds is None or overlap_area < best_in_bounds[0]:
+                            best_in_bounds = (overlap_area, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+                    else:
+                        overshoot = 0.0
+                        if self.viewport_bounds is not None:
+                            vx0, vy0, vx1, vy1 = self.viewport_bounds
+                            minx, miny, maxx, maxy = cand_poly.bounds
+                            overshoot = (
+                                max(0.0, vx0 - minx)
+                                + max(0.0, (vy0 + pad_v) - miny)
+                                + max(0.0, maxx - vx1)
+                                + max(0.0, maxy - (vy1 - pad_v))
+                            )
+                        score = overshoot * 1000.0 + overlap_area
+                        if best_any is None or score < best_any[0]:
+                            best_any = (score, end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side)
+            # Only fall back to flatter slant angles if the preferred slant couldn't fit in bounds
+            if best_in_bounds is not None:
+                break
 
         chosen = best_in_bounds or best_any
         if chosen is not None:
@@ -925,6 +954,43 @@ class PlanDrawer:
 
     # ── Topographic (Topo) Background Layer Helpers ──────────────────────────
 
+    @staticmethod
+    def _kml_hex_to_aci(kml_color: str) -> Optional[int]:
+        """Convert KML aabbggrr (or bbggrr) hex string to the nearest AutoCAD ACI color index."""
+        raw = str(kml_color or "").strip().lstrip("#").lower()
+        if len(raw) == 8:
+            raw = raw[2:]  # strip alpha (aa) -> bbggrr
+        if len(raw) != 6:
+            return None
+        try:
+            b = int(raw[0:2], 16)
+            g = int(raw[2:4], 16)
+            r = int(raw[4:6], 16)
+        except ValueError:
+            return None
+
+        palette = {
+            1: (255, 0, 0),      # Red
+            2: (255, 255, 0),    # Yellow
+            3: (0, 255, 0),      # Green
+            4: (0, 255, 255),    # Cyan
+            5: (0, 0, 255),      # Blue
+            6: (255, 0, 255),    # Magenta
+            7: (255, 255, 255),  # White / Black
+            8: (128, 128, 128),  # Grey
+        }
+        best_aci = 7
+        best_dist = float("inf")
+        for aci, (pr, pg, pb) in palette.items():
+            dist = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
+            if dist < best_dist:
+                best_dist = dist
+                best_aci = aci
+        # Pure/near-black in KML maps to ACI 7 (White/Black in AutoCAD)
+        if r < 40 and g < 40 and b < 40:
+            return 7
+        return best_aci
+
     def _classify_topo_feature(self, name: str, kml_color: str = "") -> tuple[str, str, int, int]:
         """Classify a feature by name and color into (feature_type, layer_name, color_aci, lineweight)
         strictly based on the Official Indian Railways Plan Legend.
@@ -1035,8 +1101,9 @@ class PlanDrawer:
         ]) or (name_u in ["ALIGNMENT", "CENTERLINE", "CENTRELINE", "MAIN LINE", "TRACK"]):
             return "alignment", "ALIGNMENT", self.COL_RED, 35
 
-        # Default Topo Overlay
-        return "overlay", "TOPO_OVERLAY", self.COL_GREY, 13
+        # Default Topo Overlay — preserve explicit KML color when available
+        kml_aci = self._kml_hex_to_aci(kml_color)
+        return "overlay", "TOPO_OVERLAY", kml_aci if kml_aci is not None else self.COL_GREY, 13
 
     @staticmethod
     def _parse_coord_string(coord_text: str, transformer: Any) -> list[tuple[float, float]]:
@@ -2052,24 +2119,25 @@ class PlanDrawer:
 
                 try:
                     # Assign dedicated KML layers for clear separation from Shapefiles
+                    actual_col = int(feat.color) if getattr(feat, "color", None) else self.COL_GREY
                     if feat.feature_type in ["boundary", "existing_boundary"]:
                         dxf_attrs = {
                             "layer": "KML_BOUNDARY",
-                            "color": self.kml_color,
+                            "color": actual_col,
                             "lineweight": self.kml_lineweight,
                             "linetype": self.kml_linetype,
                             "ltscale": 1.0,
                             "flags": 128,
                         }
                     elif feat.feature_type in ["road", "kutcha_road"]:
-                        dxf_attrs = {"layer": "KML_ROAD", "color": self.COL_BLACK, "lineweight": 25}
+                        dxf_attrs = {"layer": "KML_ROAD", "color": actual_col, "lineweight": 25}
                     elif feat.feature_type in ["water", "drain"]:
-                        dxf_attrs = {"layer": "KML_WATER", "color": self.COL_BLUE, "lineweight": 25}
+                        dxf_attrs = {"layer": "KML_WATER", "color": actual_col, "lineweight": 25}
                     elif feat.feature_type == "building":
-                        dxf_attrs = {"layer": "KML_BUILDING", "color": self.COL_WHITE, "lineweight": 25}
+                        dxf_attrs = {"layer": "KML_BUILDING", "color": actual_col, "lineweight": 25}
                     elif feat.feature_type == "power_line":
                         dxf_attrs = {
-                            "layer": "KML_POWER_LINE", "color": self.COL_PINK,
+                            "layer": "KML_POWER_LINE", "color": actual_col,
                             "lineweight": 18, "linetype": "POWER_LINE", "ltscale": 1.0, "flags": 128,
                         }
                     elif feat.feature_type in ["existing_track", "future_track"]:
@@ -2077,7 +2145,7 @@ class PlanDrawer:
                     else:
                         dxf_attrs = {
                             "layer": "KML_OVERLAY",
-                            "color": self.kml_color,
+                            "color": actual_col,
                             "lineweight": self.kml_lineweight,
                             "linetype": self.kml_linetype,
                             "ltscale": 1.0,
@@ -2891,6 +2959,22 @@ class PlanDrawer:
         v_min, v_max = min(v_vals), max(v_vals)
         v_mid = (v_min + v_max) / 2.0
 
+        # Dynamically shift the alignment downward only when its upper peak would
+        # collide with the Brownfield top bridge callout band and bottom space exists.
+        eff_plan_origin_y = plan_origin_y
+        if self._is_brownfield_mode() and bridge_df is not None and not bridge_df.empty:
+            vy1_est = plan_top_y - 14.0
+            band_space = min(68.0, max(42.0, (vy1_est - (plan_bot_y + 2.0)) * 0.18))
+            y_band_est = vy1_est - band_space
+            track_top_y = plan_origin_y + (v_max - v_mid) * scale_factor
+            track_bot_y = plan_origin_y + (v_min - v_mid) * scale_factor
+            clearance_above = 12.0
+            clearance_below = 15.0
+            needed_drop = track_top_y - (y_band_est - clearance_above)
+            avail_below = track_bot_y - (plan_bot_y + clearance_below)
+            if needed_drop > 0.0 and avail_below > 0.0:
+                eff_plan_origin_y = plan_origin_y - min(needed_drop, avail_below)
+
         # Infer EPSG CRS from alignment result if not explicitly passed
         if epsg_code is None and align_res is not None:
             if hasattr(align_res, "utm_info") and align_res.utm_info:
@@ -2913,7 +2997,7 @@ class PlanDrawer:
             u = (x_m - p_start.x) * cos_t + (y_m - p_start.y) * sin_t
             v = -(x_m - p_start.x) * sin_t + (y_m - p_start.y) * cos_t
             px = origin_x + (u - u_min) * scale_factor
-            py = plan_origin_y + (v - v_mid) * scale_factor
+            py = eff_plan_origin_y + (v - v_mid) * scale_factor
             return px, py
 
         if topo_feats:
@@ -2937,7 +3021,7 @@ class PlanDrawer:
             u = (pt.x - p_start.x) * cos_t + (pt.y - p_start.y) * sin_t
             v = -(pt.x - p_start.x) * sin_t + (pt.y - p_start.y) * cos_t
             px = origin_x + (u - u_min) * scale_factor
-            py = plan_origin_y + (v - v_mid) * scale_factor
+            py = eff_plan_origin_y + (v - v_mid) * scale_factor
 
             # Smooth Central Difference for exact tangent heading
             ds = 0.5
@@ -4616,27 +4700,30 @@ class PlanDrawer:
         exg_line: str,
         prop_line: str,
     ) -> None:
-        """Draw brownfield leader line (Black) with existing text above (Black) and proposed text below (Red)."""
-        msp.add_line(
-            (px, py),
-            best_p_end,
-            dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
-        )
+        """Draw brownfield straight stem + slanted leader arm (Black) with existing above (Black) and proposed below (Red)."""
         char_h = 2.2 * anno_scale
         gap = 0.65 * anno_scale
         r_rad = math.radians(r_deg)
         up_x, up_y = -math.sin(r_rad), math.cos(r_rad)
 
-        # Anchor point directly on the leader line at text start
+        # Elbow / anchor point on the leader where straight stem meets slanted text arm
         base_x = best_t_pos[0] + (0.5 * anno_scale) * up_x
         base_y = best_t_pos[1] + (0.5 * anno_scale) * up_y
 
-        if 90.0 < r_deg < 270.0:
+        # Draw 2-segment leader: straight perpendicular stem (px, py)->(base) + slanted arm (base)->(best_p_end)
+        msp.add_lwpolyline(
+            [(px, py), (base_x, base_y), best_p_end],
+            dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
+        )
+
+        if 115.0 < r_deg < 245.0:
             text_rot = (r_deg + 180.0) % 360.0
             eff_up_x, eff_up_y = -up_x, -up_y
-            anchor_x, anchor_y = best_p_end[0], best_p_end[1]
-            exg_align = MTextEntityAlignment.BOTTOM_LEFT
-            prop_align = MTextEntityAlignment.TOP_LEFT
+            # Anchor at track-side start (base) with RIGHT alignment so flipped text
+            # still grows outward away from the track, never back into the alignment.
+            anchor_x, anchor_y = base_x, base_y
+            exg_align = MTextEntityAlignment.BOTTOM_RIGHT
+            prop_align = MTextEntityAlignment.TOP_RIGHT
         else:
             text_rot = float(r_deg)
             eff_up_x, eff_up_y = up_x, up_y
@@ -4669,6 +4756,184 @@ class PlanDrawer:
             bg_scale=1.05,
         )
 
+    def _draw_brownfield_plan_bridge_band(
+        self,
+        msp: Any,
+        items: list[dict[str, Any]],
+        anno_scale: float,
+        collision_mgr: Optional[PlanTextCollisionManager],
+    ) -> int:
+        """Render Brownfield Plan View bridges with cranked vertical ordinates to a top band + 60° slanted dual-color callouts."""
+        if not items:
+            return 0
+
+        if collision_mgr is not None and collision_mgr.viewport_bounds is not None:
+            vx0, vy0, vx1, vy1 = collision_mgr.viewport_bounds
+        else:
+            xs = [it["px"] for it in items]
+            ys = [it["py"] for it in items]
+            vx0 = min(xs) - 20.0 * anno_scale
+            vx1 = max(xs) + 120.0 * anno_scale
+            vy0 = min(ys) - 40.0 * anno_scale
+            vy1 = max(ys) + 90.0 * anno_scale
+
+        band_space = min(68.0 * anno_scale, max(42.0 * anno_scale, (vy1 - vy0) * 0.18))
+        y_band = vy1 - band_space
+
+        # Horizontal callout band reference line across Plan View
+        msp.add_line(
+            (vx0, y_band),
+            (vx1, y_band),
+            dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
+        )
+
+        items_sorted = sorted(items, key=lambda it: it["px"])
+        min_gap = 9.0 * anno_scale
+        x_min_bound = vx0 + 4.0 * anno_scale
+        x_max_bound = vx1 - 15.0 * anno_scale
+
+        target_xs: list[float] = []
+        for it in items_sorted:
+            tx = max(x_min_bound, min(x_max_bound, it["px"]))
+            if target_xs and tx < target_xs[-1] + min_gap:
+                tx = target_xs[-1] + min_gap
+            target_xs.append(tx)
+
+        # Shift back left if right-edge overflow occurred
+        if target_xs and target_xs[-1] > x_max_bound:
+            overflow = target_xs[-1] - x_max_bound
+            target_xs = [max(x_min_bound, tx - overflow) for tx in target_xs]
+            for i in range(1, len(target_xs)):
+                if target_xs[i] < target_xs[i - 1] + min_gap:
+                    target_xs[i] = target_xs[i - 1] + min_gap
+
+        char_h = 2.2 * anno_scale
+        gap = 0.65 * anno_scale
+        cos_60 = math.cos(math.radians(60.0))
+        sin_60 = math.sin(math.radians(60.0))
+        max_rise = max(20.0 * anno_scale, (vy1 - y_band) - 4.0 * anno_scale)
+
+        for idx, (it, target_x) in enumerate(zip(items_sorted, target_xs)):
+            px, py = it["px"], it["py"]
+            exg_line, prop_line = it["exg_line"], it["prop_line"]
+
+            # 1. Cranked vertical ordinate from track (px, py) up to (target_x, y_band)
+            if abs(target_x - px) > 0.2:
+                jog_drop = (10.0 + (idx % 4) * 5.0) * anno_scale
+                if py < y_band:
+                    y_jog = max(py + 3.0 * anno_scale, min(y_band - 3.0 * anno_scale, y_band - jog_drop))
+                else:
+                    y_jog = (py + y_band) * 0.5
+                pts = [(px, py), (px, y_jog), (target_x, y_jog), (target_x, y_band)]
+                msp.add_lwpolyline(
+                    pts,
+                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
+                )
+            else:
+                msp.add_line(
+                    (px, py),
+                    (target_x, y_band),
+                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
+                )
+
+            # 2. 60-degree slanted leader arm above y_band
+            raw_w = max(
+                self._calc_text_width(exg_line, text_height=char_h),
+                self._calc_text_width(prop_line, text_height=char_h),
+            )
+            arm_len = raw_w * 1.25 + 2.0 * anno_scale
+            if arm_len * sin_60 > max_rise:
+                arm_len = max(12.0 * anno_scale, max_rise / sin_60)
+
+            # Mirror to 120° near right edge if 60° would cross into sidebar
+            if target_x + arm_len * cos_60 > vx1 - 2.0 * anno_scale and target_x - arm_len * cos_60 >= vx0 + 2.0 * anno_scale:
+                arm_deg = 120.0
+                dx = -arm_len * cos_60
+                dy = arm_len * sin_60
+                text_rot = 120.0
+                up_x, up_y = -sin_60, -cos_60
+                # For 120° text, keep readable from bottom by using RIGHT-aligned at arm tip
+                arm_end = (target_x + dx, y_band + dy)
+                msp.add_line(
+                    (target_x, y_band),
+                    arm_end,
+                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
+                )
+                exg_ins = (target_x + gap * up_x, y_band + gap * up_y)
+                prop_ins = (target_x - gap * up_x, y_band - gap * up_y)
+                exg_align = MTextEntityAlignment.BOTTOM_LEFT
+                prop_align = MTextEntityAlignment.TOP_LEFT
+            else:
+                dx = arm_len * cos_60
+                dy = arm_len * sin_60
+                text_rot = 60.0
+                up_x, up_y = -sin_60, cos_60
+                arm_end = (target_x + dx, y_band + dy)
+                msp.add_line(
+                    (target_x, y_band),
+                    arm_end,
+                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
+                )
+                exg_ins = (target_x + gap * up_x, y_band + gap * up_y)
+                prop_ins = (target_x - gap * up_x, y_band - gap * up_y)
+                exg_align = MTextEntityAlignment.BOTTOM_LEFT
+                prop_align = MTextEntityAlignment.TOP_LEFT
+
+            add_masked_mtext(
+                msp=msp,
+                text=exg_line,
+                insert=exg_ins,
+                char_height=char_h,
+                rotation_deg=text_rot,
+                layer="STRUCTURES_PLAN",
+                color=self.COL_BLACK,
+                style="ESP_STYLE",
+                attachment_point=exg_align,
+                bg_scale=1.05,
+            )
+            add_masked_mtext(
+                msp=msp,
+                text=prop_line,
+                insert=prop_ins,
+                char_height=char_h,
+                rotation_deg=text_rot,
+                layer="STRUCTURES_PLAN",
+                color=self.COL_RED,
+                style="ESP_STYLE",
+                attachment_point=prop_align,
+                bg_scale=1.05,
+            )
+
+            if collision_mgr is not None:
+                arm_min_x = min(target_x, arm_end[0]) - 3.0 * anno_scale
+                arm_max_x = max(target_x, arm_end[0]) + 3.0 * anno_scale
+                arm_min_y = min(y_band, arm_end[1]) - 3.0 * anno_scale
+                arm_max_y = max(y_band, arm_end[1]) + 3.0 * anno_scale
+                collision_mgr.register_box(
+                    Polygon([
+                        (arm_min_x, arm_min_y),
+                        (arm_max_x, arm_min_y),
+                        (arm_max_x, arm_max_y),
+                        (arm_min_x, arm_max_y),
+                    ])
+                )
+
+        if collision_mgr is not None and target_xs:
+            # Also reserve the horizontal band strip above y_band across the callout span
+            # so summary tables (Bridge/Curve/Gradient) never land over the callout row.
+            span_x0 = max(vx0, min(target_xs) - 5.0 * anno_scale)
+            span_x1 = min(vx1, max(target_xs) + 45.0 * anno_scale)
+            collision_mgr.register_box(
+                Polygon([
+                    (span_x0, y_band - 4.0 * anno_scale),
+                    (span_x1, y_band - 4.0 * anno_scale),
+                    (span_x1, vy1),
+                    (span_x0, vy1),
+                ])
+            )
+
+        return len(items_sorted)
+
     def _draw_bridge_callouts(
         self,
         msp: Any,
@@ -4684,6 +4949,8 @@ class PlanDrawer:
         if bridge_df is None or not hasattr(bridge_df, "empty") or bridge_df.empty:
             return
 
+        is_brownfield = self._is_brownfield_mode()
+        brownfield_items: list[dict[str, Any]] = []
         placed_boxes: list[Polygon] = []
         seen_callouts: set[tuple[str, float]] = set()
         drawn_count = 0
@@ -4822,6 +5089,7 @@ class PlanDrawer:
 
             px, py, heading = get_paper_pos(ch)
             perp = heading + (math.pi / 2.0)
+            arm_rad = perp - (math.radians(45.0) if is_brownfield else 0.0)
             w_half = max(4.0, (self.formation_width_m / 2.0) + 0.5)
 
             # Parse span length in meters from span string if available
@@ -4860,8 +5128,24 @@ class PlanDrawer:
                     span_length_m=10.0,
                 )
 
+            if is_brownfield:
+                brownfield_items.append({
+                    "ch": ch,
+                    "px": px,
+                    "py": py,
+                    "heading": heading,
+                    "exg_line": callout_lines[0],
+                    "prop_line": callout_lines[1],
+                })
+                drawn_count += 1
+                continue
+
             # 2. Dynamic Collision Avoidance Solver (Multi-Tier & Both Sides):
             sh_len = max(self._calc_text_width(line, text_height=2.2 * anno_scale) for line in callout_lines)
+            if is_brownfield:
+                # TrueType Arial MTEXT in AutoCAD is ~25% wider than simplex.shx estimate;
+                # scale up so the leader stem covers the full text and border/collision checks are accurate.
+                sh_len = sh_len * 1.25 + 2.0 * anno_scale
             callout_text_h = (2.3 * len(callout_lines) + (0.9 * max(0, len(callout_lines) - 1))) * anno_scale
             candidate_offsets = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0]
 
@@ -4878,10 +5162,12 @@ class PlanDrawer:
                     allow_flip_side=True,
                     candidate_tiers=candidate_offsets,
                     symmetric_around_leader=is_brownfield,
+                    leader_slant_deg=45.0 if is_brownfield else 0.0,
                 )
             else:
                 perp_dx, perp_dy = math.cos(perp), math.sin(perp)
-                r_deg = math.degrees(perp) % 360.0
+                arm_dx, arm_dy = math.cos(arm_rad), math.sin(arm_rad)
+                r_deg = math.degrees(arm_rad) % 360.0
                 r_rad = math.radians(r_deg)
                 t_up_x, t_up_y = -math.sin(r_rad), math.cos(r_rad)
 
@@ -4892,11 +5178,9 @@ class PlanDrawer:
 
                 for offset_raw in candidate_offsets:
                     base_dist = (w_half + offset_raw) * anno_scale
-                    lead_len = base_dist + sh_len
-                    end_cand = (px + lead_len * perp_dx, py + lead_len * perp_dy)
-
                     inner_x = px + base_dist * perp_dx
                     inner_y = py + base_dist * perp_dy
+                    end_cand = (inner_x + sh_len * arm_dx, inner_y + sh_len * arm_dy)
                     tx_cand = inner_x - (0.5 * anno_scale) * t_up_x
                     ty_cand = inner_y - (0.5 * anno_scale) * t_up_y
 
@@ -4926,10 +5210,9 @@ class PlanDrawer:
                     tier = drawn_count % 5
                     fallback_offset = 6.0 + tier * 14.0
                     base_dist = (w_half + fallback_offset) * anno_scale
-                    lead_len = base_dist + sh_len
-                    best_p_end = (px + lead_len * perp_dx, py + lead_len * perp_dy)
                     inner_x = px + base_dist * perp_dx
                     inner_y = py + base_dist * perp_dy
+                    best_p_end = (inner_x + sh_len * arm_dx, inner_y + sh_len * arm_dy)
                     best_t_pos = (
                         inner_x - (0.5 * anno_scale) * t_up_x,
                         inner_y - (0.5 * anno_scale) * t_up_y,
@@ -4986,6 +5269,14 @@ class PlanDrawer:
                 )
 
             drawn_count += 1
+
+        if is_brownfield and brownfield_items:
+            self._draw_brownfield_plan_bridge_band(
+                msp=msp,
+                items=brownfield_items,
+                anno_scale=anno_scale,
+                collision_mgr=collision_mgr,
+            )
 
     def _draw_gradient_callouts(
         self,
@@ -5743,7 +6034,7 @@ class PlanDrawer:
         if max_cy > y_min + 20.0:
             cand_ys.append(y_min + (max_cy - y_min) * 0.5)
 
-        best_score: Optional[tuple[int, int, float]] = None
+        best_score: Optional[tuple[int, int, int, float]] = None
         best_pos = (min(max(default_x, x_min), max_cx), min(max(default_y, y_min), max_cy))
 
         pad_tbl = 6.0
@@ -5761,8 +6052,18 @@ class PlanDrawer:
                     if (bx0 - pad_trk) <= tx <= (bx1 + pad_trk) and (by0 - pad_trk) <= ty <= (by1 + pad_trk):
                         trk_hits += 1
 
+                anno_hits = 0
+                if collision_mgr is not None and collision_mgr.placed_polygons:
+                    cand_poly = Polygon([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)])
+                    for placed in collision_mgr.placed_polygons:
+                        try:
+                            if cand_poly.intersects(placed):
+                                anno_hits += 1
+                        except Exception:
+                            pass
+
                 dist = math.hypot(cx - default_x, cy - default_y)
-                score = (tbl_hits, trk_hits, dist)
+                score = (tbl_hits, trk_hits, anno_hits, dist)
                 if best_score is None or score < best_score:
                     best_score = score
                     best_pos = (cx, cy)

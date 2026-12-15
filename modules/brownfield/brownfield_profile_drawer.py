@@ -43,6 +43,8 @@ _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from modules.bridge_callout_formatter import format_brownfield_bridge_lines
+
 from utils.logger import get_logger
 
 logger = get_logger("BrownfieldProfileDrawer")
@@ -3575,13 +3577,14 @@ class BrownfieldProfileDrawer:
                             return rv
                 return None
 
-            br_no_raw = _get_field(["bridge no.", "bridge_no", "br.no", "feature", "br_no"]) or f"BR @ {ch:.0f}"
+            br_no_raw = _get_field(["bridge no.", "bridge no", "bridge_no", "br.no", "feature", "br_no"]) or f"BR @ {ch:.0f}"
             br_no_str = str(br_no_raw).strip()
-            # Clean "BRNo-112" -> "112" if numeric or starts with BRNo-
-            br_clean = re.sub(r"^(?:BRNo-|BR-|BR\s*)", "", br_no_str, flags=re.IGNORECASE)
 
             exg_span = str(_get_field(["existing span", "existing_span", "exg.span", "exg_span"]) or "").strip()
-            prop_span = str(_get_field(["proposed span", "proposed_span", "prop.span", "prop_span"]) or "").strip()
+            prop_span = str(_get_field(["proposed span", "proposed_span", "prop.span", "prop_span", "span", "span_config", "size"]) or "").strip()
+            br_type = str(_get_field(["bridge type", "bridge type / description", "type", "structure_type", "bridge_type_raw"]) or "").strip()
+            exg_type = str(_get_field(["existing type", "existing_type", "exg. type", "exg_type"]) or "").strip()
+            row_dict = {str(rk).strip().lower(): rv for rk, rv in row.items() if pd.notna(rv)}
 
             def _get_level(candidates: list[str], fallback_arr: Optional[np.ndarray], default_val: float = 0.0) -> float:
                 val = _get_field(candidates)
@@ -3610,24 +3613,26 @@ class BrownfieldProfileDrawer:
                     return f"{val:.3f}"
                 return s
 
-            # Format 4 stacked lines matching Indian Railways field drawing standard
-            # Line 1 (White): CL OF EXIST . BR.NO: <no>, AT CH: <ch>M, SPAN: <exg_span>,
-            if exg_span and exg_span.lower() != "nan":
-                line1 = f"CL OF EXIST . BR.NO: {br_clean}, AT CH: {ch:.3f}M, SPAN: {exg_span},"
-            else:
-                line1 = f"CL OF EXIST . BR.NO: {br_clean}, AT CH: {ch:.3f}M,"
+            # Format 4 stacked lines matching Indian Railways brownfield standard:
+            # Line 1 (White/Black): BR. NO.<no> AT KM: <km> <TYPE> (<EXG_SPAN>)
+            # Line 2 (White/Black): EXT.BL:<ext_bl>M,EXT.FL:<ext_fl>M,EXG.RL:<exg_rl>M
+            # Line 3 (Red):         BR. NO.<no> AT CH:<ch> <TYPE> (<PROP_SPAN>)
+            # Line 4 (Red):         PROP.RL:<prop_rl>M,PROP.FL:<prop_fl>M,PROP.BL:<prop_bl>M
+            line1, line3 = format_brownfield_bridge_lines(
+                row_dict=row_dict,
+                ch_m=ch,
+                br_no=br_no_str,
+                br_type=br_type,
+                exg_span=exg_span,
+                prop_span=prop_span,
+                exg_type=exg_type,
+            )
 
             # Line 2 (White): EXT.BL:<ext_bl>M,EXT.FL:<ext_fl>M,EXG.RL:<exg_rl>M
             line2 = f"EXT.BL:{_fmt_lvl(ext_bl)}M,EXT.FL:{_fmt_lvl(ext_fl)}M,EXG.RL:{_fmt_lvl(exg_rl)}M"
 
-            # Line 3 (Red): PROP .TO BE EXTENDED WITH SPAN:<prop_span>,
-            if prop_span and prop_span.lower() != "nan" and prop_span.lower() != "existing to retain":
-                line3 = f"PROP .TO BE EXTENDED WITH SPAN:{prop_span},"
-            else:
-                line3 = "PROP .TO BE EXTENDED WITH SAME SPAN,"
-
-            # Line 4 (Red): PROP .RL:<prop_rl>M,PROP .FL:{prop_fl:.3f}M,PROP .BL:<prop_bl>M
-            line4 = f"PROP .RL:{_fmt_lvl(prop_rl)}M,PROP .FL:{_fmt_lvl(prop_fl)}M,PROP .BL:{_fmt_lvl(prop_bl)}M"
+            # Line 4 (Red): PROP.RL:<prop_rl>M,PROP.FL:<prop_fl>M,PROP.BL:<prop_bl>M
+            line4 = f"PROP.RL:{_fmt_lvl(prop_rl)}M,PROP.FL:{_fmt_lvl(prop_fl)}M,PROP.BL:{_fmt_lvl(prop_bl)}M"
 
             my_rl = y_datum + (exg_rl - datum_m) * scale_y
 

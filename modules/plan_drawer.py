@@ -43,6 +43,7 @@ from shapely.geometry import LineString, Point, Polygon, MultiLineString, MultiP
 from pyproj import Transformer
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
+from modules.bridge_callout_formatter import format_brownfield_bridge_lines
 from modules.earthwork import Earthwork
 from utils.logger import get_logger
 
@@ -4577,6 +4578,76 @@ class PlanDrawer:
         )
         return fl_val, hfl_val, bed_val
 
+    def _is_brownfield_mode(self) -> bool:
+        """Return True when PlanDrawer is running in brownfield mode."""
+        mode = str(self.config.get("project", {}).get("mode", "")).strip().lower()
+        return mode == "brownfield"
+
+    def _render_brownfield_bridge_leader(
+        self,
+        msp: Any,
+        px: float,
+        py: float,
+        best_p_end: tuple[float, float],
+        best_t_pos: tuple[float, float],
+        r_deg: float,
+        anno_scale: float,
+        exg_line: str,
+        prop_line: str,
+    ) -> None:
+        """Draw brownfield leader line (Black) with existing text above (Black) and proposed text below (Red)."""
+        msp.add_line(
+            (px, py),
+            best_p_end,
+            dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
+        )
+        char_h = 2.2 * anno_scale
+        gap = 0.65 * anno_scale
+        r_rad = math.radians(r_deg)
+        up_x, up_y = -math.sin(r_rad), math.cos(r_rad)
+
+        # Anchor point directly on the leader line at text start
+        base_x = best_t_pos[0] + (0.5 * anno_scale) * up_x
+        base_y = best_t_pos[1] + (0.5 * anno_scale) * up_y
+
+        if 90.0 < r_deg < 270.0:
+            text_rot = (r_deg + 180.0) % 360.0
+            eff_up_x, eff_up_y = -up_x, -up_y
+            anchor_x, anchor_y = best_p_end[0], best_p_end[1]
+            exg_align = MTextEntityAlignment.BOTTOM_RIGHT
+            prop_align = MTextEntityAlignment.TOP_RIGHT
+        else:
+            text_rot = float(r_deg)
+            eff_up_x, eff_up_y = up_x, up_y
+            anchor_x, anchor_y = base_x, base_y
+            exg_align = MTextEntityAlignment.BOTTOM_LEFT
+            prop_align = MTextEntityAlignment.TOP_LEFT
+
+        add_masked_mtext(
+            msp=msp,
+            text=exg_line,
+            insert=(anchor_x + gap * eff_up_x, anchor_y + gap * eff_up_y),
+            char_height=char_h,
+            rotation_deg=text_rot,
+            layer="STRUCTURES_PLAN",
+            color=self.COL_BLACK,
+            style="ESP_STYLE",
+            attachment_point=exg_align,
+            bg_scale=1.05,
+        )
+        add_masked_mtext(
+            msp=msp,
+            text=prop_line,
+            insert=(anchor_x - gap * eff_up_x, anchor_y - gap * eff_up_y),
+            char_height=char_h,
+            rotation_deg=text_rot,
+            layer="STRUCTURES_PLAN",
+            color=self.COL_RED,
+            style="ESP_STYLE",
+            attachment_point=prop_align,
+            bg_scale=1.05,
+        )
+
     def _draw_bridge_callouts(
         self,
         msp: Any,
@@ -4672,34 +4743,60 @@ class PlanDrawer:
             if br_no and not any(br_no.upper().startswith(p) for p in ["BRIDGE", "BR", "LC"]):
                 br_label = f"BRIDGE NO. {br_no}"
 
-            # Format Callout Text
-            if br_label.upper().startswith("LC") or "LC" in config_class.upper():
-                txt_callout = f"{prefix} {br_label} ({span_str if span_str else 'LC'}) AT CH.:{ch:.2f}M"
-            elif config_class.upper() in ["RUB", "ROB"]:
-                span_part = f"{span_str} " if span_str else ""
-                type_part = f"{br_type} " if br_type else ""
-                txt_callout = f"{prefix} {br_label} OF {span_part}{type_part}({config_class.upper()}) AT CH.:{ch:.2f}M".replace("  ", " ")
+            is_brownfield = self._is_brownfield_mode()
+            exg_span_str = ""
+            for key in ["existing span", "existing_span", "exg.span", "exg_span"]:
+                if key in row_dict:
+                    exg_span_str = str(row_dict[key]).strip()
+                    break
+            exg_type_str = ""
+            for key in ["existing type", "existing_type", "exg. type", "exg_type"]:
+                if key in row_dict:
+                    exg_type_str = str(row_dict[key]).strip()
+                    break
+
+            if is_brownfield:
+                exg_line, prop_line = format_brownfield_bridge_lines(
+                    row_dict=row_dict,
+                    ch_m=ch,
+                    br_no=br_no,
+                    br_type=br_type,
+                    exg_span=exg_span_str,
+                    prop_span=span_str,
+                    exg_type=exg_type_str,
+                )
+                txt_callout = prop_line
+                callout_lines = [exg_line, prop_line]
             else:
-                span_part = f"{span_str} " if span_str else ""
-                type_part = f"{br_type}" if br_type else "CULVERT"
-                txt_callout = f"{prefix} {br_label} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
+                # Format Callout Text
+                if br_label.upper().startswith("LC") or "LC" in config_class.upper():
+                    txt_callout = f"{prefix} {br_label} ({span_str if span_str else 'LC'}) AT CH.:{ch:.2f}M"
+                elif config_class.upper() in ["RUB", "ROB"]:
+                    span_part = f"{span_str} " if span_str else ""
+                    type_part = f"{br_type} " if br_type else ""
+                    txt_callout = f"{prefix} {br_label} OF {span_part}{type_part}({config_class.upper()}) AT CH.:{ch:.2f}M".replace("  ", " ")
+                else:
+                    span_part = f"{span_str} " if span_str else ""
+                    type_part = f"{br_type}" if br_type else "CULVERT"
+                    txt_callout = f"{prefix} {br_label} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
 
             dedup_key = (br_label.upper() if br_label else txt_callout.upper(), round(ch, 2))
             if dedup_key in seen_callouts:
                 continue
             seen_callouts.add(dedup_key)
 
-            fl_val, hfl_val, bed_val = self._extract_bridge_levels(row_dict, ch, valign_res=valign_res)
-            level_parts: list[str] = []
-            if fl_val is not None:
-                level_parts.append(f"FL: {fl_val:.3f}M")
-            if hfl_val is not None:
-                level_parts.append(f"HFL: {hfl_val:.2f}M")
-            if bed_val is not None:
-                level_parts.append(f"BED LEVEL: {bed_val:.2f}M")
-            callout_lines = [txt_callout]
-            if level_parts:
-                callout_lines.append("  ".join(level_parts))
+            if not is_brownfield:
+                fl_val, hfl_val, bed_val = self._extract_bridge_levels(row_dict, ch, valign_res=valign_res)
+                level_parts: list[str] = []
+                if fl_val is not None:
+                    level_parts.append(f"FL: {fl_val:.3f}M")
+                if hfl_val is not None:
+                    level_parts.append(f"HFL: {hfl_val:.2f}M")
+                if bed_val is not None:
+                    level_parts.append(f"BED LEVEL: {bed_val:.2f}M")
+                callout_lines = [txt_callout]
+                if level_parts:
+                    callout_lines.append("  ".join(level_parts))
             txt_callout_mtext = "\\P".join(callout_lines)
 
             px, py, heading = get_paper_pos(ch)
@@ -4812,26 +4909,39 @@ class PlanDrawer:
                 if chosen_poly is not None:
                     placed_boxes.append(chosen_poly.buffer(0.25 * anno_scale))
 
-            # 3. Draw Continuous Perpendicular Leader Line from track centerline (px, py) to end
-            msp.add_line(
-                (px, py),
-                best_p_end,
-                dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_RED, "lineweight": 18},
-            )
+            if is_brownfield:
+                self._render_brownfield_bridge_leader(
+                    msp=msp,
+                    px=px,
+                    py=py,
+                    best_p_end=best_p_end,
+                    best_t_pos=best_t_pos,
+                    r_deg=float(r_deg),
+                    anno_scale=anno_scale,
+                    exg_line=callout_lines[0],
+                    prop_line=callout_lines[1],
+                )
+            else:
+                # 3. Draw Continuous Perpendicular Leader Line from track centerline (px, py) to end
+                msp.add_line(
+                    (px, py),
+                    best_p_end,
+                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_RED, "lineweight": 18},
+                )
 
-            # 4. Draw Bridge details text with native AutoCAD canvas background mask
-            add_masked_mtext(
-                msp=msp,
-                text=txt_callout_mtext,
-                insert=best_t_pos,
-                char_height=2.2 * anno_scale,
-                rotation_deg=float(r_deg),
-                layer="STRUCTURES_PLAN",
-                color=self.COL_RED,
-                style="ESP_STYLE",
-                attachment_point=MTextEntityAlignment.TOP_LEFT,
-                bg_scale=1.05,
-            )
+                # 4. Draw Bridge details text with native AutoCAD canvas background mask
+                add_masked_mtext(
+                    msp=msp,
+                    text=txt_callout_mtext,
+                    insert=best_t_pos,
+                    char_height=2.2 * anno_scale,
+                    rotation_deg=float(r_deg),
+                    layer="STRUCTURES_PLAN",
+                    color=self.COL_RED,
+                    style="ESP_STYLE",
+                    attachment_point=MTextEntityAlignment.TOP_LEFT,
+                    bg_scale=1.05,
+                )
 
             drawn_count += 1
 

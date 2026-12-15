@@ -37,9 +37,11 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 import ezdxf
-from ezdxf import units
+from ezdxf import bbox, units
 from ezdxf.enums import TextEntityAlignment, MTextEntityAlignment
-from shapely.geometry import LineString, Point, Polygon, MultiLineString, MultiPolygon
+from shapely.geometry import LineString, Point, Polygon, MultiLineString, MultiPolygon, box
+from shapely.ops import unary_union
+from shapely.prepared import prep
 from pyproj import Transformer
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
@@ -236,6 +238,7 @@ class PlanTextCollisionManager:
         candidate_tiers: Optional[list[float]] = None,
         symmetric_around_leader: bool = False,
         leader_slant_deg: float = 0.0,
+        register: bool = True,
     ) -> tuple[tuple[float, float], tuple[float, float], Polygon, float, float]:
         """Find a collision-free leader line end and text position along alignment.
 
@@ -315,7 +318,8 @@ class PlanTextCollisionManager:
                     cand_poly = Polygon([p1, p2, p3, p4])
 
                     if _within_padded_viewport(cand_poly) and self.is_clear(cand_poly):
-                        self.register_box(cand_poly)
+                        if register:
+                            self.register_box(cand_poly)
                         return end_cand, (tx_cand, ty_cand), cand_poly, r_deg, side
 
                     overlap_area = 0.0
@@ -350,7 +354,8 @@ class PlanTextCollisionManager:
         chosen = best_in_bounds or best_any
         if chosen is not None:
             _, end_cand, t_pt, chosen_poly, r_deg, chosen_side = chosen
-            self.register_box(chosen_poly)
+            if register:
+                self.register_box(chosen_poly)
             return end_cand, t_pt, chosen_poly, r_deg, chosen_side
 
         # Fallback to first tier on preferred side
@@ -381,7 +386,8 @@ class PlanTextCollisionManager:
             p3 = (p2[0] - text_h * t_up_x, p2[1] - text_h * t_up_y)
             p4 = (p1[0] - text_h * t_up_x, p1[1] - text_h * t_up_y)
         chosen_poly = Polygon([p1, p2, p3, p4])
-        self.register_box(chosen_poly)
+        if register:
+            self.register_box(chosen_poly)
         return end_cand, (tx_cand, ty_cand), chosen_poly, r_deg, preferred_side
 
 
@@ -2959,21 +2965,68 @@ class PlanDrawer:
         v_min, v_max = min(v_vals), max(v_vals)
         v_mid = (v_min + v_max) / 2.0
 
-        # Dynamically shift the alignment downward only when its upper peak would
-        # collide with the Brownfield top bridge callout band and bottom space exists.
+        def _get_pos(ch: float) -> tuple[float, float, float]:
+            s = min(line_len_m, max(0.0, float(ch) - align_start_ch))
+            pt = reconstructed_line.interpolate(s)
+            u = (pt.x - p_start.x) * cos_t + (pt.y - p_start.y) * sin_t
+            v = -(pt.x - p_start.x) * sin_t + (pt.y - p_start.y) * cos_t
+            px = origin_x + (u - u_min) * scale_factor
+            py = eff_plan_origin_y + (v - v_mid) * scale_factor
+
+            # Smooth Central Difference for exact tangent heading
+            ds = 0.5
+            s_bwd = max(0.0, s - ds)
+            s_fwd = min(float(reconstructed_line.length), s + ds)
+            pt_bwd = reconstructed_line.interpolate(s_bwd)
+            pt_fwd = reconstructed_line.interpolate(s_fwd)
+            dx_t = pt_fwd.x - pt_bwd.x
+            dy_t = pt_fwd.y - pt_bwd.y
+            u_fwd = dx_t * cos_t + dy_t * sin_t
+            v_fwd = -dx_t * sin_t + dy_t * cos_t
+            heading_rad = math.atan2(v_fwd, u_fwd) if (abs(u_fwd) > 1e-6 or abs(v_fwd) > 1e-6) else 0.0
+            return px, py, heading_rad
+
+        # Preserve plan bounds and leave room for the actual bridge labels.
         eff_plan_origin_y = plan_origin_y
-        if self._is_brownfield_mode() and bridge_df is not None and not bridge_df.empty:
-            vy1_est = plan_top_y - 14.0
-            band_space = min(68.0, max(42.0, (vy1_est - (plan_bot_y + 2.0)) * 0.18))
-            y_band_est = vy1_est - band_space
+        bridge_band_y = None
+        bridge_labels = []
+        brownfield = self._is_brownfield_mode()
+        if brownfield:
+            bridge_labels = [
+                label
+                for row, ch, no, span, kind, _ in self._plan_bridge_rows(bridge_df, start_ch, end_ch)
+                for label in self._brownfield_plan_bridge_lines(row, ch, no, span, kind)
+            ]
+        if bridge_labels:
+            viewport_top = plan_top_y - 14.0
+            band_depth = self._bridge_band_depth(viewport_top - plan_bot_y - 2.0, 1.0)
+            text_run = max(self._calc_text_width(label, width_factor=1.25) for label in bridge_labels)
+            text_depth = (text_run + 2.0) * math.sin(math.radians(60.0)) + 7.0
             track_top_y = plan_origin_y + (v_max - v_mid) * scale_factor
             track_bot_y = plan_origin_y + (v_min - v_mid) * scale_factor
-            clearance_above = 12.0
-            clearance_below = 15.0
-            needed_drop = track_top_y - (y_band_est - clearance_above)
-            avail_below = track_bot_y - (plan_bot_y + clearance_below)
-            if needed_drop > 0.0 and avail_below > 0.0:
-                eff_plan_origin_y = plan_origin_y - min(needed_drop, avail_below)
+            lowest_track_top = plan_bot_y + 15.0 + track_top_y - track_bot_y
+            default_band_y = viewport_top - band_depth
+            bridge_band_y = max(
+                viewport_top - max(band_depth, text_depth),
+                min(default_band_y, lowest_track_top + 12.0),
+            )
+            available_drop = max(0.0, track_bot_y - (plan_bot_y + 15.0))
+            needed_drop = max(0.0, track_top_y - (bridge_band_y - 12.0))
+            eff_plan_origin_y -= min(needed_drop, available_drop)
+
+        elif not brownfield:
+            top_limit = plan_top_y - 16.0
+            bridge_clearance = max(4.0, self.formation_width_m / 2.0 + 0.5) + 6.0
+            needed_drop = 0.0
+            for row, ch, no, span, kind, category in self._plan_bridge_rows(bridge_df, start_ch, end_ch):
+                _, bridge_y, heading = _get_pos(ch)
+                lines = self._greenfield_plan_bridge_lines(
+                    row, ch, self._plan_bridge_label(no), span, kind, category, valign_res,
+                )
+                reach = (bridge_clearance + self._greenfield_bridge_text_width(lines, 1.0)) * max(0.0, math.cos(heading))
+                needed_drop = max(needed_drop, bridge_y + reach + 4.0 - top_limit)
+            track_bottom = plan_origin_y + (v_min - v_mid) * scale_factor
+            eff_plan_origin_y -= min(needed_drop, max(0.0, track_bottom - plan_bot_y - 15.0))
 
         # Infer EPSG CRS from alignment result if not explicitly passed
         if epsg_code is None and align_res is not None:
@@ -3014,27 +3067,6 @@ class PlanDrawer:
                 anno_scale=1.0,
                 collision_mgr=collision_mgr,
             )
-
-        def _get_pos(ch: float) -> tuple[float, float, float]:
-            s = min(line_len_m, max(0.0, float(ch) - align_start_ch))
-            pt = reconstructed_line.interpolate(s)
-            u = (pt.x - p_start.x) * cos_t + (pt.y - p_start.y) * sin_t
-            v = -(pt.x - p_start.x) * sin_t + (pt.y - p_start.y) * cos_t
-            px = origin_x + (u - u_min) * scale_factor
-            py = eff_plan_origin_y + (v - v_mid) * scale_factor
-
-            # Smooth Central Difference for exact tangent heading
-            ds = 0.5
-            s_bwd = max(0.0, s - ds)
-            s_fwd = min(float(reconstructed_line.length), s + ds)
-            pt_bwd = reconstructed_line.interpolate(s_bwd)
-            pt_fwd = reconstructed_line.interpolate(s_fwd)
-            dx_t = pt_fwd.x - pt_bwd.x
-            dy_t = pt_fwd.y - pt_bwd.y
-            u_fwd = dx_t * cos_t + dy_t * sin_t
-            v_fwd = -dx_t * sin_t + dy_t * cos_t
-            heading_rad = math.atan2(v_fwd, u_fwd) if (abs(u_fwd) > 1e-6 or abs(v_fwd) > 1e-6) else 0.0
-            return px, py, heading_rad
 
         # ── 1. Render Piecewise Track Geometry (Centerline, Rails, Formation, Boundary ROW) ──
         valid_curves = []
@@ -3256,6 +3288,7 @@ class PlanDrawer:
                 anno_scale=1.0,
                 collision_mgr=collision_mgr,
                 valign_res=valign_res,
+                bridge_band_y=bridge_band_y,
             )
 
         # Draw Gradient Callouts
@@ -4762,6 +4795,7 @@ class PlanDrawer:
         items: list[dict[str, Any]],
         anno_scale: float,
         collision_mgr: Optional[PlanTextCollisionManager],
+        band_y: Optional[float] = None,
     ) -> int:
         """Render Brownfield Plan View bridges with cranked vertical ordinates to a top band + 60° slanted dual-color callouts."""
         if not items:
@@ -4777,8 +4811,7 @@ class PlanDrawer:
             vy0 = min(ys) - 40.0 * anno_scale
             vy1 = max(ys) + 90.0 * anno_scale
 
-        band_space = min(68.0 * anno_scale, max(42.0 * anno_scale, (vy1 - vy0) * 0.18))
-        y_band = vy1 - band_space
+        y_band = band_y if band_y is not None else vy1 - self._bridge_band_depth(vy1 - vy0, anno_scale)
 
         # Horizontal callout band reference line across Plan View
         msp.add_line(
@@ -4788,30 +4821,21 @@ class PlanDrawer:
         )
 
         items_sorted = sorted(items, key=lambda it: it["px"])
-        min_gap = 9.0 * anno_scale
-        x_min_bound = vx0 + 4.0 * anno_scale
-        x_max_bound = vx1 - 15.0 * anno_scale
-
-        target_xs: list[float] = []
-        for it in items_sorted:
-            tx = max(x_min_bound, min(x_max_bound, it["px"]))
-            if target_xs and tx < target_xs[-1] + min_gap:
-                tx = target_xs[-1] + min_gap
-            target_xs.append(tx)
-
-        # Shift back left if right-edge overflow occurred
-        if target_xs and target_xs[-1] > x_max_bound:
-            overflow = target_xs[-1] - x_max_bound
-            target_xs = [max(x_min_bound, tx - overflow) for tx in target_xs]
-            for i in range(1, len(target_xs)):
-                if target_xs[i] < target_xs[i - 1] + min_gap:
-                    target_xs[i] = target_xs[i - 1] + min_gap
-
         char_h = 2.2 * anno_scale
         gap = 0.65 * anno_scale
+        edge_padding = min(9.0 * anno_scale, (vx1 - vx0) / 4.0)
+        x_min_bound = vx0 + edge_padding
+        x_max_bound = vx1 - edge_padding
+        min_gap = min(9.0 * anno_scale, (x_max_bound - x_min_bound) / max(1, len(items_sorted) - 1))
+        target_xs: list[float] = []
+        for idx, it in enumerate(items_sorted):
+            earliest = target_xs[-1] + min_gap if target_xs else x_min_bound
+            latest = x_max_bound - (len(items_sorted) - 1 - idx) * min_gap
+            target_xs.append(min(max(it["px"], earliest), latest))
+
         cos_60 = math.cos(math.radians(60.0))
         sin_60 = math.sin(math.radians(60.0))
-        max_rise = max(20.0 * anno_scale, (vy1 - y_band) - 4.0 * anno_scale)
+        text_padding = 8.0 * anno_scale
 
         for idx, (it, target_x) in enumerate(zip(items_sorted, target_xs)):
             px, py = it["px"], it["py"]
@@ -4824,87 +4848,76 @@ class PlanDrawer:
                     y_jog = max(py + 3.0 * anno_scale, min(y_band - 3.0 * anno_scale, y_band - jog_drop))
                 else:
                     y_jog = (py + y_band) * 0.5
-                pts = [(px, py), (px, y_jog), (target_x, y_jog), (target_x, y_band)]
+                stem = [(px, py), (px, y_jog), (target_x, y_jog), (target_x, y_band)]
                 msp.add_lwpolyline(
-                    pts,
-                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
+                    stem, dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
                 )
             else:
+                stem = [(px, py), (target_x, y_band)]
                 msp.add_line(
-                    (px, py),
-                    (target_x, y_band),
-                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
+                    *stem, dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
                 )
 
-            # 2. 60-degree slanted leader arm above y_band
-            raw_w = max(
-                self._calc_text_width(exg_line, text_height=char_h),
-                self._calc_text_width(prop_line, text_height=char_h),
+            # Fit the text as well as the leader within both edges of the band.
+            text_run = max(
+                self._calc_text_width(exg_line, text_height=char_h, width_factor=1.25),
+                self._calc_text_width(prop_line, text_height=char_h, width_factor=1.25),
             )
-            arm_len = raw_w * 1.25 + 2.0 * anno_scale
-            if arm_len * sin_60 > max_rise:
-                arm_len = max(12.0 * anno_scale, max_rise / sin_60)
+            desired_arm = text_run + 2.0 * anno_scale
+            right_room = vx1 - target_x
+            left_room = target_x - vx0
+            mirror = right_room < desired_arm * cos_60 + text_padding and left_room > right_room
+            arm_room = left_room if mirror else right_room
+            arm_len = min(
+                desired_arm, (arm_room - text_padding) / cos_60, (vy1 - y_band - text_padding) / sin_60,
+            )
+            arm_len = max(0.1 * anno_scale, arm_len)
+            text_h = char_h * arm_len / desired_arm
+            arm_dx = -cos_60 if mirror else cos_60
+            text_rot = 120.0 if mirror else 60.0
+            arm_end = (target_x + arm_len * arm_dx, y_band + arm_len * sin_60)
+            msp.add_line(
+                (target_x, y_band), arm_end,
+                dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
+            )
+            exg_ins = (target_x - gap * sin_60, y_band + gap * arm_dx)
+            prop_ins = (target_x + gap * sin_60, y_band - gap * arm_dx)
 
-            # Mirror to 120° near right edge if 60° would cross into sidebar
-            if target_x + arm_len * cos_60 > vx1 - 2.0 * anno_scale and target_x - arm_len * cos_60 >= vx0 + 2.0 * anno_scale:
-                arm_deg = 120.0
-                dx = -arm_len * cos_60
-                dy = arm_len * sin_60
-                text_rot = 120.0
-                up_x, up_y = -sin_60, -cos_60
-                # For 120° text, keep readable from bottom by using RIGHT-aligned at arm tip
-                arm_end = (target_x + dx, y_band + dy)
-                msp.add_line(
-                    (target_x, y_band),
-                    arm_end,
-                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
-                )
-                exg_ins = (target_x + gap * up_x, y_band + gap * up_y)
-                prop_ins = (target_x - gap * up_x, y_band - gap * up_y)
-                exg_align = MTextEntityAlignment.BOTTOM_LEFT
-                prop_align = MTextEntityAlignment.TOP_LEFT
-            else:
-                dx = arm_len * cos_60
-                dy = arm_len * sin_60
-                text_rot = 60.0
-                up_x, up_y = -sin_60, cos_60
-                arm_end = (target_x + dx, y_band + dy)
-                msp.add_line(
-                    (target_x, y_band),
-                    arm_end,
-                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
-                )
-                exg_ins = (target_x + gap * up_x, y_band + gap * up_y)
-                prop_ins = (target_x - gap * up_x, y_band - gap * up_y)
-                exg_align = MTextEntityAlignment.BOTTOM_LEFT
-                prop_align = MTextEntityAlignment.TOP_LEFT
-
-            add_masked_mtext(
+            exg_text = add_masked_mtext(
                 msp=msp,
                 text=exg_line,
                 insert=exg_ins,
-                char_height=char_h,
+                char_height=text_h,
                 rotation_deg=text_rot,
                 layer="STRUCTURES_PLAN",
                 color=self.COL_BLACK,
                 style="ESP_STYLE",
-                attachment_point=exg_align,
+                attachment_point=MTextEntityAlignment.BOTTOM_LEFT,
+                width=self._calc_text_width(exg_line, text_height=text_h, width_factor=1.25),
                 bg_scale=1.05,
             )
-            add_masked_mtext(
+            prop_text = add_masked_mtext(
                 msp=msp,
                 text=prop_line,
                 insert=prop_ins,
-                char_height=char_h,
+                char_height=text_h,
                 rotation_deg=text_rot,
                 layer="STRUCTURES_PLAN",
                 color=self.COL_RED,
                 style="ESP_STYLE",
-                attachment_point=prop_align,
+                attachment_point=MTextEntityAlignment.TOP_LEFT,
+                width=self._calc_text_width(prop_line, text_height=text_h, width_factor=1.25),
                 bg_scale=1.05,
             )
 
             if collision_mgr is not None:
+                collision_mgr.register_box(LineString(stem).buffer(0.75 * anno_scale))
+                for text_entity in (exg_text, prop_text):
+                    extents = bbox.extents([text_entity])
+                    if extents.has_data:
+                        collision_mgr.register_box(box(
+                            extents.extmin.x, extents.extmin.y, extents.extmax.x, extents.extmax.y,
+                        ))
                 arm_min_x = min(target_x, arm_end[0]) - 3.0 * anno_scale
                 arm_max_x = max(target_x, arm_end[0]) + 3.0 * anno_scale
                 arm_min_y = min(y_band, arm_end[1]) - 3.0 * anno_scale
@@ -4934,26 +4947,11 @@ class PlanDrawer:
 
         return len(items_sorted)
 
-    def _draw_bridge_callouts(
-        self,
-        msp: Any,
-        bridge_df: Optional[pd.DataFrame],
-        get_paper_pos: Any,
-        start_ch: float,
-        end_ch: float,
-        anno_scale: float,
-        collision_mgr: Optional[PlanTextCollisionManager] = None,
-        valign_res: Optional[Any] = None,
-    ) -> None:
-        """Render standard Indian Railways bridge and culvert structure callouts at 60° angle in Plan View."""
-        if bridge_df is None or not hasattr(bridge_df, "empty") or bridge_df.empty:
+    @staticmethod
+    def _plan_bridge_rows(bridge_df: Optional[pd.DataFrame], start_ch: float, end_ch: float):
+        """Read the schedule rows within the current plan's chainage range."""
+        if bridge_df is None or bridge_df.empty:
             return
-
-        is_brownfield = self._is_brownfield_mode()
-        brownfield_items: list[dict[str, Any]] = []
-        placed_boxes: list[Polygon] = []
-        seen_callouts: set[tuple[str, float]] = set()
-        drawn_count = 0
         for _, br_row in bridge_df.iterrows():
             # Build case-insensitive, stripped column dictionary
             row_dict = {str(k).strip().lower(): v for k, v in br_row.items() if pd.notna(v)}
@@ -5023,68 +5021,143 @@ class PlanDrawer:
                     config_class = str(row_dict[key]).strip()
                     break
 
-            is_exg = "EX" in config_class.upper() or "EXIST" in config_class.upper()
-            prefix = "EXG." if is_exg else "PRO."
+            yield row_dict, ch, br_no, span_str, br_type, config_class
 
-            # Format bridge label (e.g. "1" -> "BRIDGE NO. 1", "BR-1" -> "BR-1", "LC-1" -> "LC-1")
-            br_label = br_no
-            if br_no and not any(br_no.upper().startswith(p) for p in ["BRIDGE", "BR", "LC"]):
-                br_label = f"BRIDGE NO. {br_no}"
+    @staticmethod
+    def _brownfield_plan_bridge_lines(
+        row_dict: dict[str, Any], ch: float, br_no: str, span_str: str, br_type: str,
+    ) -> tuple[str, str]:
+        exg_span = next((row_dict[key] for key in ("existing span", "existing_span", "exg.span", "exg_span") if key in row_dict), "")
+        exg_type = next((row_dict[key] for key in ("existing type", "existing_type", "exg. type", "exg_type") if key in row_dict), "")
+        return format_brownfield_bridge_lines(
+            row_dict=row_dict, ch_m=ch, br_no=br_no, br_type=br_type,
+            exg_span=str(exg_span).strip(), prop_span=span_str, exg_type=str(exg_type).strip(),
+        )
 
-            is_brownfield = self._is_brownfield_mode()
-            exg_span_str = ""
-            for key in ["existing span", "existing_span", "exg.span", "exg_span"]:
-                if key in row_dict:
-                    exg_span_str = str(row_dict[key]).strip()
-                    break
-            exg_type_str = ""
-            for key in ["existing type", "existing_type", "exg. type", "exg_type"]:
-                if key in row_dict:
-                    exg_type_str = str(row_dict[key]).strip()
-                    break
+    @staticmethod
+    def _bridge_band_depth(viewport_height: float, anno_scale: float) -> float:
+        return min(68.0 * anno_scale, max(42.0 * anno_scale, viewport_height * 0.18))
 
+    @staticmethod
+    def _plan_bridge_label(bridge_no: str) -> str:
+        if bridge_no and not bridge_no.upper().startswith(("BR", "LC")):
+            return f"BRIDGE NO. {bridge_no}"
+        return bridge_no
+
+    def _greenfield_plan_bridge_lines(
+        self,
+        row_dict: dict[str, Any],
+        ch: float,
+        br_label: str,
+        span_str: str,
+        br_type: str,
+        config_class: str,
+        valign_res: Optional[Any],
+    ) -> list[str]:
+        prefix = "EXG." if "EX" in config_class.upper() else "PRO."
+        # Format Callout Text
+        if br_label.upper().startswith("LC") or "LC" in config_class.upper():
+            txt_callout = f"{prefix} {br_label} ({span_str if span_str else 'LC'}) AT CH.:{ch:.2f}M"
+        elif config_class.upper() in ["RUB", "ROB"]:
+            span_part = f"{span_str} " if span_str else ""
+            type_part = f"{br_type} " if br_type else ""
+            txt_callout = f"{prefix} {br_label} OF {span_part}{type_part}({config_class.upper()}) AT CH.:{ch:.2f}M".replace("  ", " ")
+        else:
+            span_part = f"{span_str} " if span_str else ""
+            type_part = f"{br_type}" if br_type else "CULVERT"
+            txt_callout = f"{prefix} {br_label} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
+
+        fl_val, hfl_val, bed_val = self._extract_bridge_levels(row_dict, ch, valign_res=valign_res)
+        level_parts: list[str] = []
+        if fl_val is not None:
+            level_parts.append(f"FL: {fl_val:.3f}M")
+        if hfl_val is not None:
+            level_parts.append(f"HFL: {hfl_val:.2f}M")
+        if bed_val is not None:
+            level_parts.append(f"BED LEVEL: {bed_val:.2f}M")
+        callout_lines = [txt_callout]
+        if level_parts:
+            callout_lines.append("  ".join(level_parts))
+        return callout_lines
+
+    def _greenfield_bridge_text_width(self, lines: list[str], anno_scale: float) -> float:
+        return max(self._calc_text_width(line, text_height=2.2 * anno_scale, width_factor=1.25) for line in lines)
+
+    @staticmethod
+    def _fit_greenfield_bridge_text(
+        label: Any,
+        leader_end: tuple[float, float],
+        collision_mgr: Optional[PlanTextCollisionManager],
+        anno_scale: float,
+    ) -> tuple[float, float]:
+        if collision_mgr is None:
+            return leader_end
+        extents = bbox.extents([label])
+        if not extents.has_data:
+            return leader_end
+
+        if collision_mgr.viewport_bounds is not None:
+            x_min, y_min, x_max, y_max = collision_mgr.viewport_bounds
+            padding = min(anno_scale, (x_max - x_min) / 4.0, (y_max - y_min) / 4.0)
+            x_min, y_min, x_max, y_max = x_min + padding, y_min + padding, x_max - padding, y_max - padding
+            scale = min(
+                1.0, (x_max - x_min) / max(extents.size.x, 0.01), (y_max - y_min) / max(extents.size.y, 0.01),
+            )
+            anchor = label.dxf.insert
+            if scale < 1.0:
+                label.dxf.char_height *= scale
+                label.dxf.width *= scale
+                extents = bbox.extents([label])
+            dx = max(x_min - extents.extmin.x, min(0.0, x_max - extents.extmax.x))
+            dy = max(y_min - extents.extmin.y, min(0.0, y_max - extents.extmax.y))
+            label.dxf.insert = (anchor.x + dx, anchor.y + dy, anchor.z)
+            leader_end = (
+                min(x_max, max(x_min, anchor.x + dx + (leader_end[0] - anchor.x) * scale)),
+                min(y_max, max(y_min, anchor.y + dy + (leader_end[1] - anchor.y) * scale)),
+            )
+            extents = bbox.extents([label])
+
+        collision_mgr.register_box(box(extents.extmin.x, extents.extmin.y, extents.extmax.x, extents.extmax.y))
+        return leader_end
+
+    def _draw_bridge_callouts(
+        self,
+        msp: Any,
+        bridge_df: Optional[pd.DataFrame],
+        get_paper_pos: Any,
+        start_ch: float,
+        end_ch: float,
+        anno_scale: float,
+        collision_mgr: Optional[PlanTextCollisionManager] = None,
+        valign_res: Optional[Any] = None,
+        bridge_band_y: Optional[float] = None,
+    ) -> None:
+        """Render standard Indian Railways bridge and culvert structure callouts at 60° angle in Plan View."""
+        if bridge_df is None or not hasattr(bridge_df, "empty") or bridge_df.empty:
+            return
+
+        is_brownfield = self._is_brownfield_mode()
+        brownfield_items: list[dict[str, Any]] = []
+        placed_boxes: list[Polygon] = []
+        seen_callouts: set[tuple[str, float]] = set()
+        drawn_count = 0
+        for row_dict, ch, br_no, span_str, br_type, config_class in self._plan_bridge_rows(bridge_df, start_ch, end_ch):
+            br_label = self._plan_bridge_label(br_no)
             if is_brownfield:
-                exg_line, prop_line = format_brownfield_bridge_lines(
-                    row_dict=row_dict,
-                    ch_m=ch,
-                    br_no=br_no,
-                    br_type=br_type,
-                    exg_span=exg_span_str,
-                    prop_span=span_str,
-                    exg_type=exg_type_str,
-                )
+                exg_line, prop_line = self._brownfield_plan_bridge_lines(row_dict, ch, br_no, span_str, br_type)
                 txt_callout = prop_line
                 callout_lines = [exg_line, prop_line]
             else:
-                # Format Callout Text
-                if br_label.upper().startswith("LC") or "LC" in config_class.upper():
-                    txt_callout = f"{prefix} {br_label} ({span_str if span_str else 'LC'}) AT CH.:{ch:.2f}M"
-                elif config_class.upper() in ["RUB", "ROB"]:
-                    span_part = f"{span_str} " if span_str else ""
-                    type_part = f"{br_type} " if br_type else ""
-                    txt_callout = f"{prefix} {br_label} OF {span_part}{type_part}({config_class.upper()}) AT CH.:{ch:.2f}M".replace("  ", " ")
-                else:
-                    span_part = f"{span_str} " if span_str else ""
-                    type_part = f"{br_type}" if br_type else "CULVERT"
-                    txt_callout = f"{prefix} {br_label} OF {span_part}{type_part} AT CH.:{ch:.2f}M".replace("  ", " ")
+                callout_lines = self._greenfield_plan_bridge_lines(
+                    row_dict, ch, br_label, span_str, br_type, config_class, valign_res,
+                )
+                txt_callout = callout_lines[0]
 
             dedup_key = (br_label.upper() if br_label else txt_callout.upper(), round(ch, 2))
             if dedup_key in seen_callouts:
                 continue
             seen_callouts.add(dedup_key)
 
-            if not is_brownfield:
-                fl_val, hfl_val, bed_val = self._extract_bridge_levels(row_dict, ch, valign_res=valign_res)
-                level_parts: list[str] = []
-                if fl_val is not None:
-                    level_parts.append(f"FL: {fl_val:.3f}M")
-                if hfl_val is not None:
-                    level_parts.append(f"HFL: {hfl_val:.2f}M")
-                if bed_val is not None:
-                    level_parts.append(f"BED LEVEL: {bed_val:.2f}M")
-                callout_lines = [txt_callout]
-                if level_parts:
-                    callout_lines.append("  ".join(level_parts))
             txt_callout_mtext = "\\P".join(callout_lines)
 
             px, py, heading = get_paper_pos(ch)
@@ -5141,11 +5214,7 @@ class PlanDrawer:
                 continue
 
             # 2. Dynamic Collision Avoidance Solver (Multi-Tier & Both Sides):
-            sh_len = max(self._calc_text_width(line, text_height=2.2 * anno_scale) for line in callout_lines)
-            if is_brownfield:
-                # TrueType Arial MTEXT in AutoCAD is ~25% wider than simplex.shx estimate;
-                # scale up so the leader stem covers the full text and border/collision checks are accurate.
-                sh_len = sh_len * 1.25 + 2.0 * anno_scale
+            sh_len = self._greenfield_bridge_text_width(callout_lines, anno_scale)
             callout_text_h = (2.3 * len(callout_lines) + (0.9 * max(0, len(callout_lines) - 1))) * anno_scale
             candidate_offsets = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0]
 
@@ -5161,8 +5230,7 @@ class PlanDrawer:
                     anno_scale=anno_scale,
                     allow_flip_side=True,
                     candidate_tiers=candidate_offsets,
-                    symmetric_around_leader=is_brownfield,
-                    leader_slant_deg=45.0 if is_brownfield else 0.0,
+                    register=False,
                 )
             else:
                 perp_dx, perp_dy = math.cos(perp), math.sin(perp)
@@ -5247,15 +5315,7 @@ class PlanDrawer:
                     prop_line=callout_lines[1],
                 )
             else:
-                # 3. Draw Continuous Perpendicular Leader Line from track centerline (px, py) to end
-                msp.add_line(
-                    (px, py),
-                    best_p_end,
-                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_RED, "lineweight": 18},
-                )
-
-                # 4. Draw Bridge details text with native AutoCAD canvas background mask
-                add_masked_mtext(
+                bridge_text = add_masked_mtext(
                     msp=msp,
                     text=txt_callout_mtext,
                     insert=best_t_pos,
@@ -5265,8 +5325,16 @@ class PlanDrawer:
                     color=self.COL_RED,
                     style="ESP_STYLE",
                     attachment_point=MTextEntityAlignment.TOP_LEFT,
+                    width=sh_len,
                     bg_scale=1.05,
                 )
+                best_p_end = self._fit_greenfield_bridge_text(bridge_text, best_p_end, collision_mgr, anno_scale)
+                msp.add_line(
+                    (px, py), best_p_end,
+                    dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_RED, "lineweight": 18},
+                )
+                if collision_mgr is not None:
+                    collision_mgr.register_box(LineString([(px, py), best_p_end]).buffer(0.75 * anno_scale))
 
             drawn_count += 1
 
@@ -5276,6 +5344,7 @@ class PlanDrawer:
                 items=brownfield_items,
                 anno_scale=anno_scale,
                 collision_mgr=collision_mgr,
+                band_y=bridge_band_y,
             )
 
     def _draw_gradient_callouts(
@@ -6079,6 +6148,78 @@ class PlanDrawer:
             ]))
         return bx, by
 
+    def _place_bridge_table(
+        self,
+        width: float,
+        full_height: float,
+        half_height: float,
+        can_split: bool,
+        preferred: tuple[float, float],
+        table_ctx: dict[str, Any],
+    ) -> tuple[list[tuple[float, float]], float]:
+        """Try a clear full table, then two balanced panels within the plan."""
+        x_min, y_min, x_max, y_max = table_ctx["plan_bounds"]
+        collision_mgr = table_ctx.get("collision_mgr")
+        obstacles = list(collision_mgr.placed_polygons) if collision_mgr is not None else []
+        track_pts = table_ctx.get("track_pts", [])
+        if len(track_pts) >= 2:
+            obstacles.append(LineString(track_pts).buffer(10.0))
+        obstacles.extend(box(*bounds).buffer(4.0) for bounds in table_ctx.get("occupied_boxes", []))
+        occupied = prep(unary_union(obstacles))
+
+        def clear_positions(w: float, h: float) -> list[tuple[float, float]]:
+            right, top = x_max - w, y_max - h
+            if right < x_min or top < y_min:
+                return []
+            xs = np.linspace(x_min, right, math.ceil((right - x_min) / 8.0) + 1).tolist()
+            ys = np.linspace(y_min, top, math.ceil((top - y_min) / 8.0) + 1).tolist()
+            xs.append(min(max(preferred[0], x_min), right))
+            ys.append(min(max(preferred[1], y_min), top))
+            return sorted(
+                ((x, y) for x in set(xs) for y in set(ys)
+                 if not occupied.intersects(box(x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0))),
+                key=lambda pos: (math.dist(pos, preferred), pos[1], pos[0]),
+            )
+
+        positions = clear_positions(width, full_height)
+        if positions:
+            return positions[:1], 1.0
+
+        gap = 6.0
+        if can_split:
+            for scale in (1.0, 0.9, 0.8, 0.7, 0.6):
+                w, h = width * scale, half_height * scale
+                positions = clear_positions(w, h)
+                for x, y in positions:
+                    other = min(
+                        ((px, py) for px, py in positions if abs(px - x) >= w + gap or abs(py - y) >= h + gap),
+                        key=lambda pos: math.dist(pos, (x + w + gap, y)),
+                        default=None,
+                    )
+                    if other is not None:
+                        if abs(other[0] - x) >= w + gap:
+                            return sorted([(x, y), other]), scale
+                        return sorted([(x, y), other], key=lambda pos: -pos[1]), scale
+
+        self.logger.warning("No clear plan area for the bridge schedule")
+        height = half_height if can_split else full_height
+        if not can_split:
+            scale = min(1.0, (x_max - x_min) / width, (y_max - y_min) / height)
+            return [self._find_clear_table_position(width * scale, height * scale, *preferred, table_ctx)], scale
+
+        # Keep both halves inside the sheet and separate even in a crowded plan.
+        gap = min(gap, (x_max - x_min) / 10.0, (y_max - y_min) / 10.0)
+        side_scale = min(1.0, (x_max - x_min - gap) / (2 * width), (y_max - y_min) / height)
+        stack_scale = min(1.0, (x_max - x_min) / width, (y_max - y_min - gap) / (2 * height))
+        side_by_side = side_scale >= stack_scale
+        scale = max(side_scale, stack_scale)
+        w, h = width * scale, height * scale
+        if side_by_side:
+            x, y = self._find_clear_table_position(2 * w + gap, h, *preferred, table_ctx)
+            return [(x, y), (x + w + gap, y)], scale
+        x, y = self._find_clear_table_position(w, 2 * h + gap, *preferred, table_ctx)
+        return [(x, y + h + gap), (x, y)], scale
+
     def _draw_curve_table(
         self,
         msp: Any,
@@ -6696,8 +6837,39 @@ class PlanDrawer:
                 )
         total_h = title_h + header_h + (len(valid_rows) * row_h)
 
-        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
+        if table_ctx and table_ctx.get("plan_bounds"):
+            midpoint = (len(valid_rows) + 1) // 2
+            positions, scale = self._place_bridge_table(
+                total_w, total_h, title_h + header_h + midpoint * row_h,
+                len(valid_rows) > 1, (x, y), table_ctx,
+            )
+            panels = [valid_rows[:midpoint], valid_rows[midpoint:]] if len(positions) == 2 else [valid_rows]
+            widths = [w * scale for w in col_w]
+            for (panel_x, panel_y), rows in zip(positions, panels):
+                self._render_bridge_table_panel(
+                    msp, rows, headers_lines, widths, panel_x, panel_y, anno_scale * scale,
+                    title_h * scale, header_h * scale, row_h * scale,
+                )
+            return
 
+        x, y = self._find_clear_table_position(total_w, total_h, x, y, table_ctx)
+        self._render_bridge_table_panel(msp, valid_rows, headers_lines, col_w, x, y, anno_scale, title_h, header_h, row_h)
+
+    def _render_bridge_table_panel(
+        self,
+        msp: Any,
+        valid_rows: list[dict[str, Any]],
+        headers_lines: list[list[str]],
+        col_w: list[float],
+        x: float,
+        y: float,
+        anno_scale: float,
+        title_h: float,
+        header_h: float,
+        row_h: float,
+    ) -> None:
+        total_w = sum(col_w)
+        total_h = title_h + header_h + len(valid_rows) * row_h
         # 1. Outer Box Border
         msp.add_lwpolyline(
             [(x, y), (x + total_w, y), (x + total_w, y + total_h), (x, y + total_h), (x, y)],

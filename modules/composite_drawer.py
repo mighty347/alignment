@@ -1354,6 +1354,15 @@ class CompositeDrawer:
                 if diff_col:
                     master_df["diff_rail_level_m"] = pd.to_numeric(s_df[diff_col], errors="coerce").astype(float)
 
+                # Preserve all extra/custom bandValues columns (e.g. track_center, km_stone)
+                mapped_source_cols = {
+                    "_ch", ch_col, gl_col, pfl_col, efl_col, erl_col, prl_col, cut_fill_col, diff_col
+                }
+                for extra_col in s_df.columns:
+                    if extra_col in mapped_source_cols or extra_col in master_df.columns:
+                        continue
+                    master_df[extra_col] = s_df[extra_col].values
+
                 level_cols = [
                     "elevation_m",
                     "formation_level_m",
@@ -1398,7 +1407,11 @@ class CompositeDrawer:
                         if erl_col is not None and pd.notna(r[erl_col]):
                             egl_result.dataframe.loc[idx_m[0], "existing_rail_level_m"] = float(r[erl_col])
 
-        if curve_excel_p and curve_excel_p.exists():
+        db_curves = self.config.get("curve_band_segments")
+        if db_curves is not None:
+            self.logger.info("Step 4: Using %d Backend DB curve records (skipping KML re-detection)...", len(db_curves))
+            hgeom_result = self._hgeom_from_curve_band_segments(db_curves, kml_result)
+        elif curve_excel_p and curve_excel_p.exists():
             self.logger.info("Step 4: Loading horizontal curve geometry from Excel schedule %s...", curve_excel_p.name)
             from modules.curve_excel_reader import CurveExcelReader
             hgeom_result = CurveExcelReader(self.config).read_curve_schedule(curve_excel_p, alignment_result=kml_result)
@@ -1630,6 +1643,75 @@ class CompositeDrawer:
                         align=TextEntityAlignment.BOTTOM_CENTER,
                     )
                     label_placed = True
+
+    @staticmethod
+    def _hgeom_from_curve_band_segments(segments: list[dict[str, Any]], kml_result: Any) -> Any:
+        """Build HGeomResult directly from Backend DB curve_band_segments without KML re-detection."""
+        from modules.horizontal_geometry import HGeomResult
+
+        align_line = getattr(kml_result, "alignment_line", None) if kml_result is not None else None
+        records: list[dict[str, Any]] = []
+        for idx, row in enumerate(segments):
+            radius = float(row.get("radius_m", 0.0) or 0.0)
+            if radius <= 0.0:
+                continue
+            ls_val = max(0.0, float(row.get("transition_length_m", 0.0) or 0.0))
+            lc_val = max(0.0, float(row.get("circular_length_m", row.get("circular_curve_length_m", 0.0)) or 0.0))
+            total_len = float(row.get("total_length_m", row.get("curve_length_m", 0.0)) or 0.0)
+            tptc = float(row.get("ts_chainage_m", row.get("tptc_chainage_m", 0.0)) or 0.0)
+            ctpt = float(row.get("st_chainage_m", row.get("ctpt_chainage_m", tptc + total_len)) or 0.0)
+            if total_len <= 0.0 and ctpt > tptc:
+                total_len = ctpt - tptc
+            tpcc = float(row.get("sc_chainage_m", row.get("tpcc_chainage_m", tptc + ls_val)) or 0.0)
+            ctpc = float(row.get("cs_chainage_m", row.get("ctpc_chainage_m", ctpt - ls_val)) or 0.0)
+            center_ch = float(row.get("chainage_m", (tptc + ctpt) / 2.0 if ctpt > tptc else tptc) or 0.0)
+            delta = float(row.get("deflection_deg", row.get("deflection_angle_deg", 0.0)) or 0.0)
+            degree = float(row.get("degree", row.get("degree_of_curve", 1750.0 / radius)) or (1750.0 / radius))
+            cant_mm = float(row.get("cant_mm", 0.0) or 0.0)
+            direction = str(row.get("direction", "RHS") or "RHS").strip().upper()
+            curve_no = str(row.get("curve_no", f"C-{idx + 1}") or f"C-{idx + 1}")
+            shift_val = float(row.get("shift_m", 0.0) or 0.0)
+            if shift_val <= 0.0 and ls_val > 0.0:
+                shift_val = (ls_val ** 2) / (24.0 * radius)
+            tl_val = float(row.get("tangent_length_m", 0.0) or 0.0)
+            if tl_val <= 0.0 and abs(delta) > 0.0:
+                tl_val = (ls_val / 2.0) + (radius + shift_val) * math.tan(math.radians(abs(delta)) / 2.0)
+
+            easting, northing = 0.0, 0.0
+            if align_line is not None and not align_line.is_empty and align_line.length > 0:
+                pt = align_line.interpolate(max(0.0, min(float(align_line.length), center_ch)))
+                easting, northing = float(pt.x), float(pt.y)
+
+            records.append({
+                "ip_index": idx + 1,
+                "curve_no": curve_no,
+                "easting": easting,
+                "northing": northing,
+                "chainage_m": round(center_ch, 2),
+                "deflection_deg": delta,
+                "deflection_angle_deg": abs(delta),
+                "direction": direction,
+                "radius_m": radius,
+                "degree_of_curve": degree,
+                "transition_length_m": ls_val,
+                "shift_m": round(shift_val, 4),
+                "tangent_length_m": round(tl_val, 3),
+                "circular_curve_length_m": lc_val,
+                "curve_length_m": total_len,
+                "tptc_chainage_m": round(tptc, 3),
+                "tpcc_chainage_m": round(tpcc, 3),
+                "ctpc_chainage_m": round(ctpc, 3),
+                "ctpt_chainage_m": round(ctpt, 3),
+                "cant_mm": cant_mm,
+                "track_type": row.get("track_type", "PROPOSED"),
+                "line_label": row.get("line_label", ""),
+            })
+
+        df_ips = pd.DataFrame(records)
+        return HGeomResult(
+            ip_dataframe=df_ips,
+            metadata={"source": "Backend DB curve_band_segments", "total_ips": len(df_ips)},
+        )
 
 
 if __name__ == "__main__":

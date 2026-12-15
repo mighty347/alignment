@@ -58,7 +58,7 @@ from ezdxf.enums import TextEntityAlignment
 
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
-from modules.bridge_callout_formatter import format_brownfield_bridge_lines
+from modules.bridge_callout_formatter import format_brownfield_bridge_lines, normalize_brownfield_bridge_label
 from modules.vertical_alignment import VAlignResult
 from modules.earthwork import Earthwork, EarthworkResult
 from template_models import BandRenderStyle, CurveBandStyle, GeometryBandStyles, GradientBandStyle
@@ -871,6 +871,7 @@ class ESPDrawer:
             start_ch=start_ch,
             chainages=chainages,
             fl=fl,
+            max_y=max_y,
         )
 
         # ── Slanted 60° Leader Callouts (Bridges, Culverts, Curve Transitions) ────
@@ -1071,6 +1072,7 @@ class ESPDrawer:
         start_ch: float = 0.0,
         chainages: Optional[np.ndarray] = None,
         fl: Optional[np.ndarray] = None,
+        max_y: Optional[float] = None,
     ) -> None:
         """Plot continuous smooth Bridge Hydraulic levels: HFL (Blue Line) and Bed Level (Green Line) on the Surface Profile."""
         from scipy.interpolate import PchipInterpolator
@@ -1188,17 +1190,20 @@ class ESPDrawer:
 
 
         # ── 3. Individual Structure Station Callout Tags ──
-        for br in bridge_records:
+        drawing_cfg = self.config.get("drawing", {})
+        tag_text_h = float(drawing_cfg.get("hydraulic_tag_text_height_mm", 1.6))
+        tag_pitch = float(drawing_cfg.get("hydraulic_tag_line_pitch_mm", 2.6))
+        tag_gap = float(drawing_cfg.get("hydraulic_tag_gap_mm", 2.0))
+        tag_pad_x = float(drawing_cfg.get("hydraulic_tag_pad_x_mm", 4.0))
+        char_w = float(drawing_cfg.get("hydraulic_tag_char_width_factor", 1.05)) * tag_text_h
+
+        placed_tag_boxes: list[tuple[float, float, float, float]] = []
+        for br in sorted(bridge_records, key=lambda r: float(r["ch"])):
             ch = br["ch"]
             hfl_val = br["hfl"]
             bed_val = br["bed"]
-            span_w_m = br["span_w_m"]
 
             x_center = self._ch_to_x(ch, origin_x, start_ch=start_ch)
-            half_w_mm = (span_w_m / 2.0 / self.h_scale) * 1000.0
-            half_w_mm = max(3.5, min(18.0, half_w_mm))
-            x1_bar = max(origin_x, x_center - half_w_mm)
-            x2_bar = min(origin_x + draw_length_mm, x_center + half_w_mm)
 
             fl_val = br.get("fl")
             y_pfl = origin_y + 10.0
@@ -1210,45 +1215,63 @@ class ESPDrawer:
                         fl_val = interp_fl
                     y_pfl = self._elev_to_y(interp_fl, datum_elev, origin_y)
 
-            # Attach HFL, Bed Level & Formation Level text values cleanly ABOVE the Proposed Formation Level (PFL)
-            y_text_base = y_pfl + 1.5
+            tag_lines: list[tuple[str, str, int]] = []
             if bed_val is not None and not np.isnan(bed_val):
-                txt_bed = msp.add_text(
-                    f"BED LEVEL: {bed_val:.2f}m",
-                    dxfattribs={
-                        "height": 1.6,
-                        "layer": "PROFILE_BED_LEVEL",
-                        "style": "ESP_STYLE",
-                        "color": self.COL_WHITE,
-                    }
-                )
-                txt_bed.set_placement((x_center, y_text_base), align=TextEntityAlignment.BOTTOM_CENTER)
-                y_text_base += 2.6
-
+                tag_lines.append((f"BED LEVEL: {bed_val:.2f}m", "PROFILE_BED_LEVEL", self.COL_WHITE))
             if hfl_val is not None and not np.isnan(hfl_val):
-                txt_hfl = msp.add_text(
-                    f"HFL: {hfl_val:.2f}m",
-                    dxfattribs={
-                        "height": 1.6,
-                        "layer": "PROFILE_HFL",
-                        "style": "ESP_STYLE",
-                        "color": self.COL_BLUE,
-                    }
-                )
-                txt_hfl.set_placement((x_center, y_text_base), align=TextEntityAlignment.BOTTOM_CENTER)
-                y_text_base += 2.6
-
+                tag_lines.append((f"HFL: {hfl_val:.2f}m", "PROFILE_HFL", self.COL_BLUE))
             if fl_val is not None and not np.isnan(fl_val):
-                txt_pfl = msp.add_text(
-                    f"FL: {fl_val:.3f}m",
-                    dxfattribs={
-                        "height": 1.6,
-                        "layer": "PROFILE_FL",
-                        "style": "ESP_STYLE",
-                        "color": self.COL_RED,
-                    }
+                tag_lines.append((f"FL: {fl_val:.3f}m", "PROFILE_FL", self.COL_RED))
+
+            if not tag_lines:
+                continue
+
+            tag_w = max(len(txt) for txt, _, _ in tag_lines) * char_w + tag_pad_x
+            tag_h = len(tag_lines) * tag_pitch
+            x0 = x_center - tag_w / 2.0
+            x1 = x_center + tag_w / 2.0
+
+            # Move upward if overlapping any previously placed hydraulic tag
+            y_base = y_pfl + tag_gap
+            max_tag_rise = float(drawing_cfg.get("hydraulic_tag_max_rise_mm", 75.0))
+            y_ceil = (max_y - tag_h - 1.0) if max_y is not None else (origin_y + max_tag_rise)
+            for _ in range(len(placed_tag_boxes) + 1):
+                hit_y1: Optional[float] = None
+                for bx0, by0, bx1, by1 in placed_tag_boxes:
+                    if x0 < bx1 and x1 > bx0 and y_base < by1 and (y_base + tag_h) > by0:
+                        if hit_y1 is None or by1 > hit_y1:
+                            hit_y1 = by1
+                if hit_y1 is None:
+                    break
+                next_y = hit_y1 + tag_gap
+                if next_y > y_ceil:
+                    y_base = max(y_base, y_ceil)
+                    break
+                y_base = next_y
+
+            placed_tag_boxes.append((x0, y_base, x1, y_base + tag_h))
+
+            # Draw thin vertical leader if tag was elevated above PFL
+            if y_base > y_pfl + tag_gap + 0.5:
+                msp.add_line(
+                    (x_center, y_pfl),
+                    (x_center, y_base - 0.4),
+                    dxfattribs={"layer": "PROFILE_GRID", "color": self.COL_GREY, "lineweight": 13},
                 )
-                txt_pfl.set_placement((x_center, y_text_base), align=TextEntityAlignment.BOTTOM_CENTER)
+
+            y_curr = y_base
+            for txt_str, layer_name, col_aci in tag_lines:
+                txt_ent = msp.add_text(
+                    txt_str,
+                    dxfattribs={
+                        "height": tag_text_h,
+                        "layer": layer_name,
+                        "style": "ESP_STYLE",
+                        "color": col_aci,
+                    },
+                )
+                txt_ent.set_placement((x_center, y_curr), align=TextEntityAlignment.BOTTOM_CENTER)
+                y_curr += tag_pitch
 
     def _draw_slanted_leader_callouts(
 
@@ -1416,9 +1439,7 @@ class ESPDrawer:
             if not is_dup:
                 unique_callouts.append((ch, label_text, is_exg, dual_lines))
 
-        last_drawn_cx = -999.0
-        stagger_toggle = False
-
+        visible_callouts: list[dict[str, Any]] = []
         end_ch = start_ch + (draw_length_mm / 1000.0) * self.h_scale
         for ch, label_text, is_existing, dual_lines in unique_callouts:
             if not (start_ch <= ch <= end_ch):
@@ -1426,15 +1447,92 @@ class ESPDrawer:
             raw_cx = self._ch_to_x(ch, origin_x, start_ch=start_ch)
             if raw_cx < origin_x - 0.5 or raw_cx > (origin_x + draw_length_mm + 0.5):
                 continue
+            visible_callouts.append({
+                "ch": ch,
+                "raw_cx": raw_cx,
+                "label_text": label_text,
+                "is_existing": is_existing,
+                "dual_lines": dual_lines,
+            })
 
-            if raw_cx - last_drawn_cx < 12.0:
-                cx = max(raw_cx, last_drawn_cx + 6.0)
-                stagger_toggle = not stagger_toggle
+        if not visible_callouts:
+            return
+
+        drawing_cfg = self.config.get("drawing", {})
+        slant_deg = float(drawing_cfg.get("profile_callout_slant_deg", 60.0))
+        text_h = float(drawing_cfg.get("profile_callout_text_height_mm", 2.2))
+        line_pitch = float(drawing_cfg.get("profile_callout_line_spacing_mm", text_h * 1.45))
+        max_rise_mm = float(drawing_cfg.get("profile_callout_max_rise_mm", 38.0))
+        min_gap_mm = float(drawing_cfg.get("profile_callout_min_gap_mm", 7.5))
+        pad_mm = float(drawing_cfg.get("profile_callout_pad_mm", 2.0))
+        max_shift_mm = float(drawing_cfg.get("profile_callout_max_shift_mm", 55.0))
+        start_along = float(drawing_cfg.get("profile_callout_start_along_mm", 1.5))
+
+        angle_rad = math.radians(slant_deg)
+        cos_a = math.cos(angle_rad)
+        sin_a = max(math.sin(angle_rad), 1e-4)
+        char_w = text_h * 0.70  # Average character width for AutoCAD font
+
+        # Wrap very long labels so slanted text stays compact and within headroom
+        default_max_chars = max(16, int((max_rise_mm / sin_a - start_along - 2.0) / max(char_w, 1e-4))) if drawing_cfg.get("profile_callout_wrap_to_rise", False) and max_rise_mm > 0.0 else 46
+        max_chars = int(drawing_cfg.get("profile_callout_max_chars", default_max_chars))
+
+        right_limit = origin_x + draw_length_mm - 2.0
+        left_limit = origin_x + 2.0
+
+        for item in visible_callouts:
+            if item["dual_lines"] is not None:
+                exg_txt, prop_txt = item["dual_lines"]
+                exg_lines = self._wrap_callout_lines(exg_txt, max_chars)
+                prop_lines = self._wrap_callout_lines(prop_txt, max_chars)
+                max_len_chars = max(
+                    max((len(ln) for ln in exg_lines), default=0),
+                    max((len(ln) for ln in prop_lines), default=0),
+                )
+                item["above_lines"] = exg_lines
+                item["below_lines"] = prop_lines
             else:
-                cx = raw_cx
-                stagger_toggle = False
+                lbl_lines = self._wrap_callout_lines(item["label_text"], max_chars)
+                max_len_chars = max((len(ln) for ln in lbl_lines), default=0)
+                item["above_lines"] = lbl_lines
+                item["below_lines"] = []
 
-            last_drawn_cx = cx
+            leader_len = start_along + max_len_chars * char_w + 2.0
+            if max_rise_mm > 0.0 and leader_len * sin_a > max_rise_mm:
+                leader_len = max(start_along + 8.0, max_rise_mm / sin_a)
+            item["leader_len"] = leader_len
+            item["max_cx"] = max(left_limit, right_limit - leader_len * cos_a)
+
+        # Compute required horizontal gap between consecutive parallel callouts
+        req_gaps: list[float] = []
+        for idx in range(len(visible_callouts) - 1):
+            curr_it = visible_callouts[idx]
+            next_it = visible_callouts[idx + 1]
+            h_below_curr = len(curr_it["below_lines"]) * line_pitch
+            h_above_next = len(next_it["above_lines"]) * line_pitch
+            req_perp = h_below_curr + h_above_next + pad_mm
+            req_gaps.append(max(min_gap_mm, req_perp / sin_a))
+
+        raw_xs = [it["raw_cx"] for it in visible_callouts]
+        max_xs = [it["max_cx"] for it in visible_callouts]
+        target_xs = self._deconflict_profile_callouts(
+            raw_xs=raw_xs,
+            req_gaps=req_gaps,
+            min_x=left_limit,
+            max_xs=max_xs,
+            max_shift_mm=max_shift_mm,
+        )
+
+        jog_fractions = (0.30, 0.45, 0.60, 0.75)
+        jog_idx = 0
+
+        for idx, item in enumerate(visible_callouts):
+            ch = item["ch"]
+            raw_cx = item["raw_cx"]
+            cx = target_xs[idx]
+            leader_len = item["leader_len"]
+            dual_lines = item["dual_lines"]
+            is_existing = item["is_existing"]
 
             pfl_y = origin_y
             if len(chainages) > 0 and len(fl) > 0:
@@ -1443,48 +1541,18 @@ class ESPDrawer:
                     fl_val = float(np.interp(ch, chainages[mask], fl[mask]))
                     pfl_y = self._elev_to_y(fl_val, datum_elev, origin_y)
 
-            start_along = 6.0 if stagger_toggle else 1.5
-            text_h = 2.2
-            char_w = text_h * 0.70  # Average character width for AutoCAD font
-            if dual_lines is not None:
-                text_len = max(len(dual_lines[0]), len(dual_lines[1])) * char_w
-            else:
-                text_len = len(label_text) * char_w
-            leader_len = start_along + text_len + 2.0
-
-            angle_rad = math.radians(60)
-            cos_60 = math.cos(angle_rad)
-            sin_60 = math.sin(angle_rad)
-            max_rise_mm = float(self.config.get("drawing", {}).get("profile_callout_max_rise_mm", 38.0))
-            if max_rise_mm > 0.0 and leader_len * sin_60 > max_rise_mm:
-                leader_len = max(start_along + 8.0, max_rise_mm / sin_60)
-
-            right_limit = origin_x + draw_length_mm - 2.0
-            if cx + leader_len * cos_60 > right_limit and cx - leader_len * cos_60 >= origin_x + 2.0:
-                # Mirror to 120° (up-left) near right edge so leader does not enter sidebar
-                dx = -leader_len * cos_60
-                dy = leader_len * sin_60
-                text_rot = 120.0
-                text_x = cx - start_along * cos_60 - 0.5 * sin_60
-                text_y = max_y + start_along * sin_60 - 0.5 * cos_60
-                below_x = cx - start_along * cos_60 + 0.5 * sin_60
-                below_y = max_y + start_along * sin_60 + 0.5 * cos_60
-            else:
-                dx = leader_len * cos_60
-                dy = leader_len * sin_60
-                text_rot = 60.0
-                text_x = cx + start_along * cos_60 - 0.5 * sin_60
-                text_y = max_y + start_along * sin_60 + 0.5 * cos_60
-                below_x = cx + start_along * cos_60 + 0.5 * sin_60
-                below_y = max_y + start_along * sin_60 - 0.5 * cos_60
-
+            dx = leader_len * cos_a
+            dy = leader_len * sin_a
+            text_rot = slant_deg
             end_x = cx + dx
             end_y = max_y + dy
 
-            # 1. Drop line from PFL with internal dogleg step if shifted (exactly matching user diagram)
+            # 1. Drop line from PFL with staggered internal dogleg step if shifted
             drop_col = self.COL_BLACK if dual_lines is not None else self.COL_RED
             if abs(cx - raw_cx) > 0.05:
-                y_jog = pfl_y + (max_y - pfl_y) * 0.50
+                frac = jog_fractions[jog_idx % len(jog_fractions)]
+                jog_idx += 1
+                y_jog = pfl_y + (max_y - pfl_y) * frac
                 msp.add_line((raw_cx, pfl_y), (raw_cx, y_jog), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
                 msp.add_line((raw_cx, y_jog), (cx, y_jog), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
                 msp.add_line((cx, y_jog), (cx, max_y), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
@@ -1494,25 +1562,120 @@ class ESPDrawer:
             # 2. Slanted leader line starting directly from (cx, max_y)
             msp.add_line((cx, max_y), (end_x, end_y), dxfattribs={"layer": "PROFILE_VIP", "color": drop_col, "lineweight": 13})
 
-            if dual_lines is not None:
-                exg_txt, prop_txt = dual_lines
-                msp.add_text(
-                    exg_txt,
-                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": "DATA_BLACK", "style": "ESP_STYLE", "color": self.COL_BLACK},
-                ).set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
-                msp.add_text(
-                    prop_txt,
-                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": "DATA_RED", "style": "ESP_STYLE", "color": self.COL_RED},
-                ).set_placement((below_x, below_y), align=TextEntityAlignment.TOP_LEFT)
-            else:
-                text_color = self.COL_WHITE if is_existing else self.COL_RED
-                text_layer = "DATA_BLACK" if is_existing else "DATA_RED"
+            base_x = cx + start_along * cos_a
+            base_y = max_y + start_along * sin_a
 
-                txt_call = msp.add_text(
-                    label_text,
-                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": text_layer, "style": "ESP_STYLE", "color": text_color}
-                )
-                txt_call.set_placement((text_x, text_y), align=TextEntityAlignment.BOTTOM_LEFT)
+            # Render lines above leader (top-to-bottom order)
+            above_lines = item["above_lines"]
+            n_above = len(above_lines)
+            for ln_idx, ln_txt in enumerate(above_lines):
+                perp_off = 0.5 + (n_above - 1 - ln_idx) * line_pitch
+                tx = base_x - perp_off * sin_a
+                ty = base_y + perp_off * cos_a
+                if dual_lines is not None:
+                    txt_col, txt_lay = self.COL_BLACK, "DATA_BLACK"
+                else:
+                    txt_col = self.COL_WHITE if is_existing else self.COL_RED
+                    txt_lay = "DATA_BLACK" if is_existing else "DATA_RED"
+                msp.add_text(
+                    ln_txt,
+                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": txt_lay, "style": "ESP_STYLE", "color": txt_col},
+                ).set_placement((tx, ty), align=TextEntityAlignment.BOTTOM_LEFT)
+
+            # Render lines below leader (top-to-bottom order)
+            below_lines = item["below_lines"]
+            for ln_idx, ln_txt in enumerate(below_lines):
+                perp_off = 0.5 + ln_idx * line_pitch
+                bx = base_x + perp_off * sin_a
+                by = base_y - perp_off * cos_a
+                msp.add_text(
+                    ln_txt,
+                    dxfattribs={"height": text_h, "rotation": text_rot, "layer": "DATA_RED", "style": "ESP_STYLE", "color": self.COL_RED},
+                ).set_placement((bx, by), align=TextEntityAlignment.TOP_LEFT)
+
+    @staticmethod
+    def _wrap_callout_lines(text: str, max_chars: int) -> list[str]:
+        """Wrap a callout string cleanly at word boundaries to fit within max_chars."""
+        cleaned = " ".join(str(text).split())
+        if not cleaned or len(cleaned) <= max_chars:
+            return [cleaned] if cleaned else []
+
+        lines: list[str] = []
+        current = ""
+        for word in cleaned.split(" "):
+            if not current:
+                current = word
+            elif len(current) + 1 + len(word) <= max_chars:
+                current = f"{current} {word}"
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines
+
+    @staticmethod
+    def _deconflict_profile_callouts(
+        raw_xs: Sequence[float],
+        req_gaps: Sequence[float],
+        min_x: float,
+        max_xs: Sequence[float],
+        max_shift_mm: float = 55.0,
+    ) -> list[float]:
+        """Deconflict parallel slanted callout anchor X positions without flipping angles."""
+        n = len(raw_xs)
+        if n == 0:
+            return []
+        if n == 1:
+            return [max(min_x, min(float(raw_xs[0]), float(max_xs[0])))]
+
+        pos = [max(min_x, min(float(raw_xs[i]), float(max_xs[i]))) for i in range(n)]
+
+        for _ in range(150):
+            max_violation = 0.0
+            # Forward pass
+            for i in range(n - 1):
+                req = req_gaps[i]
+                dist = pos[i + 1] - pos[i]
+                if dist < req:
+                    overlap = req - dist
+                    max_violation = max(max_violation, overlap)
+                    pos[i] -= overlap * 0.5
+                    pos[i + 1] += overlap * 0.5
+
+            # Backward pass
+            for i in range(n - 2, -1, -1):
+                req = req_gaps[i]
+                dist = pos[i + 1] - pos[i]
+                if dist < req:
+                    overlap = req - dist
+                    max_violation = max(max_violation, overlap)
+                    pos[i] -= overlap * 0.5
+                    pos[i + 1] += overlap * 0.5
+
+            # Clamp within sheet bounds and max_shift_mm
+            for i in range(n):
+                shift = pos[i] - float(raw_xs[i])
+                if abs(shift) > max_shift_mm:
+                    pos[i] = float(raw_xs[i]) + math.copysign(max_shift_mm, shift)
+                pos[i] = max(min_x, min(pos[i], float(max_xs[i])))
+
+            if max_violation < 1e-4:
+                break
+
+        # Final backward pass from right_limit so right-edge labels stay inside sheet
+        for i in range(n - 2, -1, -1):
+            req = req_gaps[i]
+            if pos[i + 1] - pos[i] < req:
+                pos[i] = max(min_x, pos[i + 1] - req)
+
+        # Final forward pass to guarantee strict monotonic clearance
+        for i in range(n - 1):
+            req = req_gaps[i]
+            if pos[i + 1] < pos[i] + req:
+                pos[i + 1] = pos[i] + req
+
+        return pos
 
 
 
@@ -1762,12 +1925,23 @@ class ESPDrawer:
             if candidate and candidate in profile_df.columns and profile_df[candidate].notna().any():
                 return candidate
         norm_map = {cls._normalize_band_key(c): c for c in profile_df.columns}
+        flat_map = {cls._normalize_band_key(c).replace("_", ""): c for c in profile_df.columns}
         for candidate in (key, label):
             norm_cand = cls._normalize_band_key(candidate)
             if norm_cand and norm_cand in norm_map:
                 col = norm_map[norm_cand]
                 if profile_df[col].notna().any():
                     return col
+            flat_cand = norm_cand.replace("_", "")
+            if flat_cand and flat_cand in flat_map:
+                col = flat_map[flat_cand]
+                if profile_df[col].notna().any():
+                    return col
+
+        if cls._normalize_band_key(key).replace("_", "") in ("trackcenter", "trackcentre"):
+            for alias in ("trackcenter", "trackcenterm", "trackcentre", "trackcentrem", "tc"):
+                if alias in flat_map and profile_df[flat_map[alias]].notna().any():
+                    return flat_map[alias]
         return None
 
     def _draw_custom_band_values(
@@ -4826,6 +5000,8 @@ class ESPDrawer:
         end_ch = start_ch + total_length_m
 
         draw_count: int = 0
+        seen_callouts: list[tuple[str, float]] = []
+        dedup_tol_m = float(self.config.get("drawing", {}).get("plan_bridge_dedup_tol_m", 5.0))
 
         ca_cfg = self.config.get("drawing", {}).get("collision_avoidance", {})
         ca_enabled = bool(ca_cfg.get("enabled", True))
@@ -4931,6 +5107,12 @@ class ESPDrawer:
                 type_part = f"{b_type}" if b_type else "CULVERT"
                 text_str = f"PRO. {b_no} OF {span_part}{type_part} AT CH.:{ch_val:.2f}M".replace("  ", " ")
 
+            dedup_name = normalize_brownfield_bridge_label(b_no, ch_val) if b_no else text_str.upper()
+            tol = dedup_tol_m if b_no else 0.01
+            if any(prev_name == dedup_name and abs(ch_val - prev_ch) <= tol for prev_name, prev_ch in seen_callouts):
+                continue
+            seen_callouts.append((dedup_name, ch_val))
+
             txt_len_mm = len(text_str) * 1.9 + 6.0
 
             # Perpendicular angles to track heading
@@ -4991,11 +5173,17 @@ class ESPDrawer:
                                 margin_mm=box_margin_mm,
                             )
 
-                            has_collision = False
-                            for pb in self.placed_plan_boxes:
-                                if self._boxes_intersect(cand_box, pb):
-                                    has_collision = True
-                                    break
+                            has_collision = (
+                                end_x > origin_x + draw_len_mm - 2.0
+                                or end_x < origin_x + 2.0
+                                or cand_box[2] > origin_x + draw_len_mm - 2.0
+                                or cand_box[0] < origin_x + 2.0
+                            )
+                            if not has_collision:
+                                for pb in self.placed_plan_boxes:
+                                    if self._boxes_intersect(cand_box, pb):
+                                        has_collision = True
+                                        break
 
                             if not has_collision:
                                 chosen_knee_x = knee_x

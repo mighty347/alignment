@@ -692,6 +692,15 @@ class VerticalAlignment:
             if diff_key and diff_key in df_survey.columns:
                 df_new["diff_rail_level_m"] = pd.to_numeric(df_survey[diff_key], errors="coerce").values
 
+            # Preserve all extra/custom bandValues columns (e.g. track_center, km_stone)
+            mapped_survey_cols = {
+                "_ch_m", ch_col, ogl_key, pfl_key, prl_key, efl_key, erl_key, cut_fill_key, diff_key
+            }
+            for extra_col in df_survey.columns:
+                if extra_col in mapped_survey_cols or extra_col in df_new.columns:
+                    continue
+                df_new[extra_col] = df_survey[extra_col].values
+
             # Drop non-level rows (e.g. ROW-only points) so NaN gaps do not dilute PFL coverage or plot as 0.0
             _level_cols = [
                 "elevation_m",
@@ -703,10 +712,24 @@ class VerticalAlignment:
             df_new = df_new.dropna(subset=_level_cols, how="all").reset_index(drop=True)
 
             # Carry over spatial coordinates if available
-            if "easting_m" in df_profile.columns and "northing_m" in df_profile.columns and not df_new.empty:
-                ch_old = df_profile["chainage_m"].values
-                df_new["easting_m"] = np.interp(df_new["chainage_m"].values, ch_old, df_profile["easting_m"].values)
-                df_new["northing_m"] = np.interp(df_new["chainage_m"].values, ch_old, df_profile["northing_m"].values)
+            if (
+                "easting_m" in df_profile.columns
+                and "northing_m" in df_profile.columns
+                and not df_new.empty
+                and not df_profile.empty
+            ):
+                ch_old = pd.to_numeric(df_profile["chainage_m"], errors="coerce").to_numpy(dtype=float)
+                e_old = pd.to_numeric(df_profile["easting_m"], errors="coerce").to_numpy(dtype=float)
+                n_old = pd.to_numeric(df_profile["northing_m"], errors="coerce").to_numpy(dtype=float)
+                valid = np.isfinite(ch_old) & np.isfinite(e_old) & np.isfinite(n_old)
+                if np.any(valid):
+                    order = np.argsort(ch_old[valid])
+                    df_new["easting_m"] = np.interp(
+                        df_new["chainage_m"].values, ch_old[valid][order], e_old[valid][order]
+                    )
+                    df_new["northing_m"] = np.interp(
+                        df_new["chainage_m"].values, ch_old[valid][order], n_old[valid][order]
+                    )
 
             if not df_new.empty:
                 df_profile = df_new

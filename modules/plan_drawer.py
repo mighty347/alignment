@@ -45,7 +45,7 @@ from shapely.prepared import prep
 from pyproj import Transformer
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
-from modules.bridge_callout_formatter import format_brownfield_bridge_lines
+from modules.bridge_callout_formatter import format_brownfield_bridge_lines, normalize_brownfield_bridge_label
 from modules.earthwork import Earthwork
 from utils.logger import get_logger
 
@@ -3147,9 +3147,10 @@ class PlanDrawer:
                 pm = _get_pos(c_mid)[:2]
                 p2 = _get_pos(c_e)[:2]
 
-                arc_res = self._fit_arc_from_3_points(p1, pm, p2)
+                # Use exact nominal design radius R so the AutoCAD ARC entity properties match R in DB/callout box
+                arc_res = self._arc_from_2_points_and_radius(p1, p2, radius=rad * scale_factor, pm=pm, is_right_turn=is_right_turn)
                 if arc_res is None:
-                    arc_res = self._arc_from_2_points_and_radius(p1, p2, radius=rad * scale_factor, pm=pm, is_right_turn=is_right_turn)
+                    arc_res = self._fit_arc_from_3_points(p1, pm, p2)
                 if arc_res is not None:
                     center, r_exact, sa, ea = arc_res
                     msp.add_arc(
@@ -4811,77 +4812,233 @@ class PlanDrawer:
             vy0 = min(ys) - 40.0 * anno_scale
             vy1 = max(ys) + 90.0 * anno_scale
 
-        y_band = band_y if band_y is not None else vy1 - self._bridge_band_depth(vy1 - vy0, anno_scale)
-
-        # Horizontal callout band reference line across Plan View
-        msp.add_line(
-            (vx0, y_band),
-            (vx1, y_band),
-            dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
-        )
+        band_depth = self._bridge_band_depth(vy1 - vy0, anno_scale)
+        y_band = band_y if band_y is not None else vy1 - band_depth
 
         items_sorted = sorted(items, key=lambda it: it["px"])
         char_h = 2.2 * anno_scale
-        gap = 0.65 * anno_scale
+        base_min_gap = float(self.config.get("drawing", {}).get("plan_bridge_min_gap_mm", 9.0)) * anno_scale
+        pad_mm = float(self.config.get("drawing", {}).get("plan_bridge_pad_mm", 2.0)) * anno_scale
+        line_pitch = char_h * 1.45
+        sin_60 = math.sin(math.radians(60.0))
+        text_padding = 8.0 * anno_scale
         edge_padding = min(9.0 * anno_scale, (vx1 - vx0) / 4.0)
         x_min_bound = vx0 + edge_padding
         x_max_bound = vx1 - edge_padding
-        min_gap = min(9.0 * anno_scale, (x_max_bound - x_min_bound) / max(1, len(items_sorted) - 1))
-        target_xs: list[float] = []
-        for idx, it in enumerate(items_sorted):
-            earliest = target_xs[-1] + min_gap if target_xs else x_min_bound
-            latest = x_max_bound - (len(items_sorted) - 1 - idx) * min_gap
-            target_xs.append(min(max(it["px"], earliest), latest))
+        max_single_band_shift = float(
+            self.config.get("drawing", {}).get("plan_bridge_overflow_shift_mm", 35.0)
+        ) * anno_scale
 
+        # Check if single top band is too crowded and bottom space below track is available
+        min_py = min(float(it["py"]) for it in items_sorted)
+        can_use_bottom = (
+            len(items_sorted) >= 2
+            and band_y is None
+            and (min_py - vy0) >= (band_depth + 12.0 * anno_scale)
+        )
+
+        use_dual_band = False
+        if can_use_bottom:
+            est_req = len(items_sorted) * max(base_min_gap, (2.0 * line_pitch + pad_mm) / sin_60)
+            avail_span = max(1.0, x_max_bound - x_min_bound)
+            if est_req > avail_span:
+                use_dual_band = True
+            else:
+                # Also check local cluster crowding (e.g. 4 culverts within 30mm on a 900mm sheet)
+                cluster_span = float(items_sorted[-1]["px"]) - float(items_sorted[0]["px"])
+                for i in range(len(items_sorted) - 2):
+                    local_dx = float(items_sorted[i + 2]["px"]) - float(items_sorted[i]["px"])
+                    if local_dx < 2.0 * base_min_gap and est_req > cluster_span + max_single_band_shift:
+                        use_dual_band = True
+                        break
+
+        if use_dual_band:
+            top_items = items_sorted[0::2]
+            bot_items = items_sorted[1::2]
+        else:
+            top_items = items_sorted
+            bot_items = []
+
+        total_drawn = 0
+        if top_items:
+            total_drawn += self._render_plan_bridge_band_group(
+                msp=msp,
+                items_sorted=top_items,
+                band_y=y_band,
+                vx0=vx0,
+                vy0=vy0,
+                vx1=vx1,
+                vy1=vy1,
+                anno_scale=anno_scale,
+                collision_mgr=collision_mgr,
+                is_bottom=False,
+            )
+        if bot_items:
+            y_band_bot = vy0 + band_depth
+            total_drawn += self._render_plan_bridge_band_group(
+                msp=msp,
+                items_sorted=bot_items,
+                band_y=y_band_bot,
+                vx0=vx0,
+                vy0=vy0,
+                vx1=vx1,
+                vy1=vy1,
+                anno_scale=anno_scale,
+                collision_mgr=collision_mgr,
+                is_bottom=True,
+            )
+
+        return total_drawn
+
+    def _render_plan_bridge_band_group(
+        self,
+        msp: Any,
+        items_sorted: list[dict[str, Any]],
+        band_y: float,
+        vx0: float,
+        vy0: float,
+        vx1: float,
+        vy1: float,
+        anno_scale: float,
+        collision_mgr: Optional[PlanTextCollisionManager],
+        is_bottom: bool = False,
+    ) -> int:
+        """Render one horizontal bridge callout band (top +60 deg or bottom -60 deg) in Plan View."""
+        msp.add_line(
+            (vx0, band_y),
+            (vx1, band_y),
+            dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
+        )
+
+        char_h = 2.2 * anno_scale
+        gap = 0.65 * anno_scale
         cos_60 = math.cos(math.radians(60.0))
         sin_60 = math.sin(math.radians(60.0))
         text_padding = 8.0 * anno_scale
 
-        for idx, (it, target_x) in enumerate(zip(items_sorted, target_xs)):
-            px, py = it["px"], it["py"]
-            exg_line, prop_line = it["exg_line"], it["prop_line"]
+        edge_padding = min(9.0 * anno_scale, (vx1 - vx0) / 4.0)
+        x_min_bound = vx0 + edge_padding
+        x_max_bound = vx1 - edge_padding
+        base_min_gap = float(self.config.get("drawing", {}).get("plan_bridge_min_gap_mm", 9.0)) * anno_scale
+        pad_mm = float(self.config.get("drawing", {}).get("plan_bridge_pad_mm", 2.0)) * anno_scale
+        line_pitch = char_h * 1.45
 
-            # 1. Cranked vertical ordinate from track (px, py) up to (target_x, y_band)
+        max_chars = int(self.config.get("drawing", {}).get("plan_bridge_callout_max_chars", 46))
+        available_rise = max(
+            6.0 * anno_scale,
+            (band_y - vy0 - text_padding) if is_bottom else (vy1 - band_y - text_padding),
+        )
+
+        item_arms: list[tuple[float, float, str, str, int, int]] = []
+        max_xs: list[float] = []
+        for it in items_sorted:
+            exg_raw = it["exg_line"]
+            prop_raw = it["prop_line"]
+            exg_txt = self._wrap_mtext_lines(exg_raw, max_chars) if len(exg_raw) > max_chars else exg_raw
+            prop_txt = self._wrap_mtext_lines(prop_raw, max_chars) if len(prop_raw) > max_chars else prop_raw
+            exg_parts = exg_txt.split("\\P") if exg_txt else [""]
+            prop_parts = prop_txt.split("\\P") if prop_txt else [""]
+            exg_longest = max(exg_parts, key=len)
+            prop_longest = max(prop_parts, key=len)
+            text_run = max(
+                self._calc_text_width(exg_longest, text_height=char_h, width_factor=1.25),
+                self._calc_text_width(prop_longest, text_height=char_h, width_factor=1.25),
+            )
+            desired_arm = text_run + 2.0 * anno_scale
+            arm_len = min(desired_arm, available_rise / sin_60)
+            arm_len = max(0.1 * anno_scale, arm_len)
+            item_arms.append((desired_arm, arm_len, exg_txt, prop_txt, len(exg_parts), len(prop_parts)))
+            max_xs.append(max(x_min_bound, vx1 - text_padding - arm_len * cos_60))
+
+        # Per-pair horizontal clearance from actual wrapped line heights above/below leader
+        n_items = len(items_sorted)
+        req_gaps: list[float] = []
+        for i in range(n_items - 1):
+            n_below_curr = item_arms[i][5]
+            n_above_next = item_arms[i + 1][4]
+            req_perp = (n_below_curr + n_above_next) * line_pitch + pad_mm
+            req_gaps.append(max(base_min_gap, req_perp / sin_60))
+
+        total_req = sum(req_gaps)
+        avail_span = max(1.0, (max_xs[-1] if max_xs else x_max_bound) - x_min_bound)
+        if total_req > avail_span and total_req > 0.0:
+            scale_g = avail_span / total_req
+            req_gaps = [g * scale_g for g in req_gaps]
+
+        # Multi-pass relaxation + backward right-edge clamp so all labels stay parallel
+        target_xs = [max(x_min_bound, min(float(it["px"]), max_xs[i])) for i, it in enumerate(items_sorted)]
+        for _ in range(100):
+            moved = False
+            for i in range(n_items - 1):
+                g_req = req_gaps[i]
+                if target_xs[i + 1] - target_xs[i] < g_req:
+                    overlap = g_req - (target_xs[i + 1] - target_xs[i])
+                    target_xs[i] -= overlap * 0.5
+                    target_xs[i + 1] += overlap * 0.5
+                    moved = True
+            for i in range(n_items - 2, -1, -1):
+                g_req = req_gaps[i]
+                if target_xs[i + 1] - target_xs[i] < g_req:
+                    overlap = g_req - (target_xs[i + 1] - target_xs[i])
+                    target_xs[i] -= overlap * 0.5
+                    target_xs[i + 1] += overlap * 0.5
+                    moved = True
+            for i in range(n_items):
+                target_xs[i] = max(x_min_bound, min(target_xs[i], max_xs[i]))
+            if not moved:
+                break
+
+        for i in range(n_items - 2, -1, -1):
+            g_req = req_gaps[i]
+            if target_xs[i + 1] - target_xs[i] < g_req:
+                target_xs[i] = max(x_min_bound, target_xs[i + 1] - g_req)
+        for i in range(n_items - 1):
+            g_req = req_gaps[i]
+            if target_xs[i + 1] < target_xs[i] + g_req:
+                target_xs[i + 1] = target_xs[i] + g_req
+
+        for idx, (it, target_x, (desired_arm, arm_len, exg_line, prop_line, _, _)) in enumerate(
+            zip(items_sorted, target_xs, item_arms)
+        ):
+            px, py = it["px"], it["py"]
+
+            # 1. Cranked vertical ordinate from track (px, py) to (target_x, band_y)
             if abs(target_x - px) > 0.2:
                 jog_drop = (10.0 + (idx % 4) * 5.0) * anno_scale
-                if py < y_band:
-                    y_jog = max(py + 3.0 * anno_scale, min(y_band - 3.0 * anno_scale, y_band - jog_drop))
+                if not is_bottom and py < band_y:
+                    y_jog = max(py + 3.0 * anno_scale, min(band_y - 3.0 * anno_scale, band_y - jog_drop))
+                elif is_bottom and py > band_y:
+                    y_jog = min(py - 3.0 * anno_scale, max(band_y + 3.0 * anno_scale, band_y + jog_drop))
                 else:
-                    y_jog = (py + y_band) * 0.5
-                stem = [(px, py), (px, y_jog), (target_x, y_jog), (target_x, y_band)]
+                    y_jog = (py + band_y) * 0.5
+                stem = [(px, py), (px, y_jog), (target_x, y_jog), (target_x, band_y)]
                 msp.add_lwpolyline(
                     stem, dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
                 )
             else:
-                stem = [(px, py), (target_x, y_band)]
+                stem = [(px, py), (target_x, band_y)]
                 msp.add_line(
                     *stem, dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 15},
                 )
 
-            # Fit the text as well as the leader within both edges of the band.
-            text_run = max(
-                self._calc_text_width(exg_line, text_height=char_h, width_factor=1.25),
-                self._calc_text_width(prop_line, text_height=char_h, width_factor=1.25),
-            )
-            desired_arm = text_run + 2.0 * anno_scale
-            right_room = vx1 - target_x
-            left_room = target_x - vx0
-            mirror = right_room < desired_arm * cos_60 + text_padding and left_room > right_room
-            arm_room = left_room if mirror else right_room
-            arm_len = min(
-                desired_arm, (arm_room - text_padding) / cos_60, (vy1 - y_band - text_padding) / sin_60,
-            )
+            right_room = max(0.1 * anno_scale, vx1 - target_x - text_padding)
+            arm_len = min(arm_len, right_room / cos_60)
             arm_len = max(0.1 * anno_scale, arm_len)
-            text_h = char_h * arm_len / desired_arm
-            arm_dx = -cos_60 if mirror else cos_60
-            text_rot = 120.0 if mirror else 60.0
-            arm_end = (target_x + arm_len * arm_dx, y_band + arm_len * sin_60)
+            text_h = char_h * min(1.0, arm_len / max(desired_arm, 1e-4))
+            arm_dx = cos_60
+            arm_dy = -sin_60 if is_bottom else sin_60
+            text_rot = 300.0 if is_bottom else 60.0
+            arm_end = (target_x + arm_len * arm_dx, band_y + arm_len * arm_dy)
             msp.add_line(
-                (target_x, y_band), arm_end,
+                (target_x, band_y), arm_end,
                 dxfattribs={"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 18},
             )
-            exg_ins = (target_x - gap * sin_60, y_band + gap * arm_dx)
-            prop_ins = (target_x + gap * sin_60, y_band - gap * arm_dx)
+            if is_bottom:
+                exg_ins = (target_x + gap * sin_60, band_y + gap * cos_60)
+                prop_ins = (target_x - gap * sin_60, band_y - gap * cos_60)
+            else:
+                exg_ins = (target_x - gap * sin_60, band_y + gap * cos_60)
+                prop_ins = (target_x + gap * sin_60, band_y - gap * cos_60)
 
             exg_text = add_masked_mtext(
                 msp=msp,
@@ -4920,8 +5077,8 @@ class PlanDrawer:
                         ))
                 arm_min_x = min(target_x, arm_end[0]) - 3.0 * anno_scale
                 arm_max_x = max(target_x, arm_end[0]) + 3.0 * anno_scale
-                arm_min_y = min(y_band, arm_end[1]) - 3.0 * anno_scale
-                arm_max_y = max(y_band, arm_end[1]) + 3.0 * anno_scale
+                arm_min_y = min(band_y, arm_end[1]) - 3.0 * anno_scale
+                arm_max_y = max(band_y, arm_end[1]) + 3.0 * anno_scale
                 collision_mgr.register_box(
                     Polygon([
                         (arm_min_x, arm_min_y),
@@ -4932,20 +5089,40 @@ class PlanDrawer:
                 )
 
         if collision_mgr is not None and target_xs:
-            # Also reserve the horizontal band strip above y_band across the callout span
-            # so summary tables (Bridge/Curve/Gradient) never land over the callout row.
             span_x0 = max(vx0, min(target_xs) - 5.0 * anno_scale)
             span_x1 = min(vx1, max(target_xs) + 45.0 * anno_scale)
+            res_y0 = vy0 if is_bottom else (band_y - 4.0 * anno_scale)
+            res_y1 = (band_y + 4.0 * anno_scale) if is_bottom else vy1
             collision_mgr.register_box(
                 Polygon([
-                    (span_x0, y_band - 4.0 * anno_scale),
-                    (span_x1, y_band - 4.0 * anno_scale),
-                    (span_x1, vy1),
-                    (span_x0, vy1),
+                    (span_x0, res_y0),
+                    (span_x1, res_y0),
+                    (span_x1, res_y1),
+                    (span_x0, res_y1),
                 ])
             )
 
         return len(items_sorted)
+
+    @staticmethod
+    def _wrap_mtext_lines(text: str, max_chars: int) -> str:
+        """Wrap an MTEXT string at word boundaries using DXF \\P paragraph breaks."""
+        cleaned = " ".join(str(text).split())
+        if not cleaned or len(cleaned) <= max_chars:
+            return cleaned
+        lines: list[str] = []
+        current = ""
+        for word in cleaned.split(" "):
+            if not current:
+                current = word
+            elif len(current) + 1 + len(word) <= max_chars:
+                current = f"{current} {word}"
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return "\\P".join(lines)
 
     @staticmethod
     def _plan_bridge_rows(bridge_df: Optional[pd.DataFrame], start_ch: float, end_ch: float):
@@ -5139,7 +5316,8 @@ class PlanDrawer:
         is_brownfield = self._is_brownfield_mode()
         brownfield_items: list[dict[str, Any]] = []
         placed_boxes: list[Polygon] = []
-        seen_callouts: set[tuple[str, float]] = set()
+        seen_callouts: list[tuple[str, float]] = []
+        dedup_tol_m = float(self.config.get("drawing", {}).get("plan_bridge_dedup_tol_m", 5.0))
         drawn_count = 0
         for row_dict, ch, br_no, span_str, br_type, config_class in self._plan_bridge_rows(bridge_df, start_ch, end_ch):
             br_label = self._plan_bridge_label(br_no)
@@ -5153,10 +5331,11 @@ class PlanDrawer:
                 )
                 txt_callout = callout_lines[0]
 
-            dedup_key = (br_label.upper() if br_label else txt_callout.upper(), round(ch, 2))
-            if dedup_key in seen_callouts:
+            dedup_name = normalize_brownfield_bridge_label(br_no, ch) if br_no else txt_callout.upper()
+            tol = dedup_tol_m if br_no else 0.01
+            if any(prev_name == dedup_name and abs(ch - prev_ch) <= tol for prev_name, prev_ch in seen_callouts):
                 continue
-            seen_callouts.add(dedup_key)
+            seen_callouts.append((dedup_name, ch))
 
             txt_callout_mtext = "\\P".join(callout_lines)
 

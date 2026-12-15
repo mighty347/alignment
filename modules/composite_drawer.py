@@ -547,7 +547,13 @@ class CompositeDrawer:
                     )
                     num_data_rows = len(resolved_bands)
                     data_band_h = sum(float(b.get("height_mm", row_height)) for b in resolved_bands)
-                    data_origin_y = margin_bot + data_band_h
+
+                    # Template viewports use top-down paper mm; convert to DXF bottom-up mm.
+                    pv_bot_y = sheet_height - (float(pv.y) + float(pv.h))
+                    plv_bot_y = sheet_height - (float(plv.y) + float(plv.h))
+                    plv_top_y = sheet_height - float(plv.y)
+
+                    data_origin_y = max(margin_bot + data_band_h, pv_bot_y)
                     profile_origin_y = data_origin_y
 
                     # Compute sheet-wide min/max elevations across EGL, PFL, and brownfield profiles
@@ -575,10 +581,14 @@ class CompositeDrawer:
                     )
                     y_scale_mm_per_m = 1000.0 / self.v_scale if self.v_scale > 0 else 2.0
                     required_prof_h = (grid_top_elev - datum_elev) * y_scale_mm_per_m
-                    profile_top_y = max(profile_origin_y + pv.h, profile_origin_y + required_prof_h)
+                    profile_top_y = max(profile_origin_y + float(pv.h), profile_origin_y + required_prof_h)
 
-                    plan_bot_y = profile_top_y + margin_mid
-                    plan_top_y = sheet_height - margin_top
+                    plan_bot_y = max(profile_top_y + margin_mid, plv_bot_y)
+                    plan_top_y = min(sheet_height - margin_top, plv_top_y)
+                    min_plan_h = max(float(plv.h), float(self.config.get("drawing", {}).get("min_plan_height_mm", 120.0)))
+                    if (plan_top_y - plan_bot_y) < min_plan_h:
+                        sheet_height = plan_bot_y + min_plan_h + margin_top
+                        plan_top_y = sheet_height - margin_top
                     plan_area_h = plan_top_y - plan_bot_y
                     plan_origin_y = (plan_bot_y + plan_top_y) / 2.0
                 else:
@@ -905,10 +915,176 @@ class CompositeDrawer:
             dxfattribs={"layer": "BORDER", "color": sb_color, "lineweight": sb_lineweight},
         )
 
-        # Render sidebar boxes from template_db when present; if empty, keep only the sidebar panel frame
+        # Render sidebar boxes from template_db when present; otherwise fall back to structured SidebarConfig fields
         custom_boxes = self._extract_sidebar_boxes()
         if custom_boxes:
             self._draw_sidebar_from_boxes(msp, custom_boxes, x0, x1, y0, y1, sb_color)
+        elif self.template and getattr(self.template, "sidebar", None) is not None:
+            self._draw_structured_sidebar(
+                msp=msp,
+                sidebar=self.template.sidebar,
+                x0=x0,
+                x1=x1,
+                y0=y0,
+                y1=y1,
+                sb_color=sb_color,
+                sheet_index=sheet_index,
+                total_sheets=total_sheets,
+                start_ch=start_ch,
+                end_ch=end_ch,
+                ip_df=ip_df,
+                bridge_df=bridge_df,
+            )
+
+    def _draw_structured_sidebar(
+        self,
+        msp: Any,
+        sidebar: Any,
+        x0: float,
+        x1: float,
+        y0: float,
+        y1: float,
+        sb_color: int,
+        sheet_index: int,
+        total_sheets: int,
+        start_ch: float,
+        end_ch: float,
+        ip_df: Optional[pd.DataFrame],
+        bridge_df: Optional[pd.DataFrame],
+    ) -> None:
+        """Render typed SidebarConfig (title_block, notes.clauses, schedules) when sidebar.boxes is absent."""
+        import textwrap
+
+        pad = 4.0
+        tx0, tx1 = x0 + pad, x1 - pad
+        avail_w = max(20.0, tx1 - tx0)
+        max_chars = max(18, int(avail_w / 1.8))
+
+        # Reserve bottom compartment for Title Block
+        tb_h = min(130.0, max(70.0, (y1 - y0) * 0.22))
+        tb_top_y = y0 + tb_h
+        msp.add_line((x0, tb_top_y), (x1, tb_top_y), dxfattribs={"layer": "BORDER", "color": sb_color, "lineweight": 25})
+        self._draw_structured_title_block(
+            msp, getattr(sidebar, "title_block", None), tx0, tx1, y0 + pad, tb_top_y - pad,
+            sb_color, sheet_index, total_sheets, start_ch, end_ch, max_chars,
+        )
+
+        # Top-down cursor for Notes and optional Schedules above Title Block
+        cursor_y = y1 - pad
+        clauses = getattr(getattr(sidebar, "notes", None), "clauses", None) or []
+        if clauses:
+            msp.add_text(
+                "GENERAL NOTES:",
+                dxfattribs={"height": 3.2, "layer": "BORDER", "color": sb_color},
+            ).set_placement((tx0, cursor_y), align=TextEntityAlignment.TOP_LEFT)
+            cursor_y -= 6.0
+            for idx, clause in enumerate(clauses, start=1):
+                clean = self._strip_markup(clause).strip()
+                if not clean:
+                    continue
+                for line in textwrap.wrap(f"{idx}. {clean}", width=max_chars):
+                    if cursor_y - 3.5 <= tb_top_y + pad:
+                        break
+                    msp.add_text(
+                        line,
+                        dxfattribs={"height": 2.3, "layer": "BORDER", "color": sb_color},
+                    ).set_placement((tx0, cursor_y), align=TextEntityAlignment.TOP_LEFT)
+                    cursor_y -= 3.6
+            cursor_y -= 3.0
+
+        # Optional Curve & Bridge Schedules in remaining middle space
+        curve_cfg = getattr(sidebar, "curve_schedule", None)
+        if curve_cfg is not None and getattr(curve_cfg, "enabled", True) and ip_df is not None and not ip_df.empty:
+            cursor_y = self._draw_structured_schedule(
+                msp, "CURVE SCHEDULE", ip_df, ("chainage_m", "radius_m", "deflection_deg"),
+                start_ch, end_ch, x0, x1, tx0, cursor_y, tb_top_y + pad, sb_color, max_chars,
+            )
+
+        bridge_cfg = getattr(sidebar, "bridge_schedule", None)
+        if bridge_cfg is not None and getattr(bridge_cfg, "enabled", True) and bridge_df is not None and not bridge_df.empty:
+            self._draw_structured_schedule(
+                msp, "BRIDGE SCHEDULE", bridge_df, ("chainage_m", "bridge_no", "span_m"),
+                start_ch, end_ch, x0, x1, tx0, cursor_y, tb_top_y + pad, sb_color, max_chars,
+            )
+
+    def _draw_structured_title_block(
+        self,
+        msp: Any,
+        tb: Any,
+        tx0: float,
+        tx1: float,
+        by0: float,
+        by1: float,
+        sb_color: int,
+        sheet_index: int,
+        total_sheets: int,
+        start_ch: float,
+        end_ch: float,
+        max_chars: int,
+    ) -> None:
+        """Render TitleBlock metadata inside the bottom compartment of the right sidebar."""
+        import textwrap
+
+        cx = (tx0 + tx1) / 2.0
+        y = by1
+        entries = [
+            (getattr(tb, "zonal_railway", "INDIAN RAILWAYS"), 3.8),
+            (getattr(tb, "division", "HEADQUARTERS"), 2.8),
+            (getattr(tb, "project_name", "NEW B.G. CORRIDOR"), 2.8),
+            (getattr(tb, "drawing_title", "COMPOSITE PLAN AND LONGITUDINAL SECTION"), 2.6),
+            (f"CH: {start_ch:.0f}m TO {end_ch:.0f}m", 2.5),
+            (f"SHEET {sheet_index} OF {total_sheets}", 3.0),
+        ]
+        for text_val, text_h in entries:
+            for line in textwrap.wrap(self._strip_markup(text_val), width=max_chars):
+                if y - text_h < by0:
+                    return
+                msp.add_text(
+                    line,
+                    dxfattribs={"height": text_h, "layer": "BORDER", "color": sb_color},
+                ).set_placement((cx, y), align=TextEntityAlignment.TOP_CENTER)
+                y -= text_h + 2.2
+
+    def _draw_structured_schedule(
+        self,
+        msp: Any,
+        title: str,
+        df: pd.DataFrame,
+        cols: tuple[str, ...],
+        start_ch: float,
+        end_ch: float,
+        x0: float,
+        x1: float,
+        tx0: float,
+        cursor_y: float,
+        min_y: float,
+        sb_color: int,
+        max_chars: int,
+    ) -> float:
+        """Render a compact schedule block for curves or bridges in the sidebar."""
+        if cursor_y - 12.0 <= min_y:
+            return cursor_y
+        msp.add_line((x0, cursor_y + 1.5), (x1, cursor_y + 1.5), dxfattribs={"layer": "BORDER", "color": sb_color, "lineweight": 18})
+        msp.add_text(
+            title,
+            dxfattribs={"height": 3.0, "layer": "BORDER", "color": sb_color},
+        ).set_placement((tx0, cursor_y), align=TextEntityAlignment.TOP_LEFT)
+        cursor_y -= 5.0
+
+        sub_df = df
+        if "chainage_m" in df.columns:
+            sub_df = df[(df["chainage_m"] >= start_ch - 0.01) & (df["chainage_m"] <= end_ch + 0.01)]
+        avail_cols = [c for c in cols if c in sub_df.columns]
+        for _, row in sub_df.head(12).iterrows():
+            if cursor_y - 3.5 <= min_y:
+                break
+            summary = " | ".join(f"{c.split('_')[0]}:{row[c]}" for c in avail_cols)[:max_chars]
+            msp.add_text(
+                summary,
+                dxfattribs={"height": 2.2, "layer": "BORDER", "color": sb_color},
+            ).set_placement((tx0, cursor_y), align=TextEntityAlignment.TOP_LEFT)
+            cursor_y -= 3.5
+        return cursor_y - 3.0
 
     @staticmethod
     def _strip_markup(raw_text: str) -> str:

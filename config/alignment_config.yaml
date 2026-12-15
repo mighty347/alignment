@@ -48,6 +48,7 @@ curve_standards:
   default_radius_m: 1000.0            # Fallback radius when no survey curvature can be fitted
   min_fallback_radius_m: 175.0        # IRSOD BG absolute floor radius (m) when auto-fitting tight tangents
   fallback_tangent_headroom_ratio: 0.90  # Max fraction of leg length consumed by auto-fallback tangent
+  min_reverse_curve_straight_m: 50.0  # Minimum straight tangent gap between reverse curves (m)
 
 tangent_point_standards:
   entry_tangent_to_transition_label: "TPTC-1"   # TS: Tangent to Transition Curve (Entry)

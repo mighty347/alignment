@@ -476,19 +476,11 @@ class LSectionKafkaService:
 
             job_id = f"kafka_{uuid.uuid4().hex[:12]}"
             if line_type in ("BROWNFIELD", "GAUGE_CONVERSION"):
-                from brownfield.brownfield_models import (
-                    BrownfieldCompositeGenerateRequest,
-                    BrownfieldScope,
-                )
+                from brownfield.brownfield_models import BrownfieldCompositeGenerateRequest
                 from brownfield.brownfield_router import _execute_brownfield_composite_job
 
-                raw_scope = payload.get("brownfieldScope") or payload.get("brownfield_scope")
                 bf_req = BrownfieldCompositeGenerateRequest(
                     version_id=str(version_id),
-                    brownfield_scope=BrownfieldScope.normalize(raw_scope) if raw_scope else None,
-                    existing_kml_urls=list(payload.get("existingKmlUrls") or payload.get("existing_kml_urls") or []),
-                    proposed_kml_urls=list(payload.get("proposedKmlUrls") or payload.get("proposed_kml_urls") or []),
-                    track_kmls=list(payload.get("trackKmls") or payload.get("track_kmls") or []),
                     template_id=template_id,
                     template=template_obj,
                     custom_bands=custom_bands,

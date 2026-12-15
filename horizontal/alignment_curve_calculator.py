@@ -195,6 +195,9 @@ class AlignmentCurveCalculator:
         self.fallback_tangent_headroom_ratio = float(
             curve_std.get("fallback_tangent_headroom_ratio", 0.90)
         )
+        self.min_reverse_curve_straight_m = float(
+            curve_std.get("min_reverse_curve_straight_m", 50.0)
+        )
 
         tp_std = self.config.get("tangent_point_standards", {})
         self.tp_labels: Dict[str, str] = {
@@ -251,6 +254,7 @@ class AlignmentCurveCalculator:
         start_chainage_m: float = 0.0,
         epsg: Optional[int] = None,
         auto_clamp_to_headroom: bool = False,
+        validate_reverse_curve_gap: bool = True,
     ) -> CalculatedAlignment:
         """Calculate horizontal alignment elements from traverse control points [P_start, PI_1, ..., P_end]."""
         if len(control_points) < 2:
@@ -308,6 +312,9 @@ class AlignmentCurveCalculator:
         n = len(control_points)
         elem_idx = 1
         curve_counter = 1
+        prev_curve_direction: Optional[CurveDirection] = None
+        prev_curve_id: Optional[str] = None
+        prev_curve_st_ch: Optional[float] = None
 
         for i in range(1, n - 1):
             p_prev = control_points[i - 1]
@@ -360,6 +367,8 @@ class AlignmentCurveCalculator:
             radius_m = spec.get("radius_m")
             degree_of_curve = spec.get("degree_of_curve")
             speed_kmh = spec.get("speed_kmh", self.default_speed_kmh)
+            use_transition = bool(spec.get("use_transition", True))
+            manual_lt = spec.get("transition_length_m")
 
             avail_in = (pi[0] - last_exit_point[0]) * u1x + (pi[1] - last_exit_point[1]) * u1y
             headroom = min(avail_in, len2 if i == n - 2 else len2 * 0.48)
@@ -382,6 +391,8 @@ class AlignmentCurveCalculator:
                 degree_of_curve=degree_of_curve,
                 speed_kmh=speed_kmh,
                 bound_transition=True,
+                use_transition=use_transition,
+                transition_length_m=manual_lt,
             )
 
             if (not has_explicit_curve or auto_clamp_to_headroom) and headroom > 0.0 and solved_curve.tangent_length_m > headroom:
@@ -412,6 +423,8 @@ class AlignmentCurveCalculator:
                         radius_m=r_fallback,
                         speed_kmh=speed_kmh,
                         bound_transition=True,
+                        use_transition=use_transition,
+                        transition_length_m=manual_lt,
                     )
                 if has_explicit_curve and solved_curve.radius_m < orig_r:
                     warnings.append(
@@ -446,6 +459,17 @@ class AlignmentCurveCalculator:
                 current_chainage += tangent_before_len
 
             ch_ts = current_chainage
+            if prev_curve_direction is not None and prev_curve_direction != direction and prev_curve_st_ch is not None:
+                straight_gap = ch_ts - prev_curve_st_ch
+                if straight_gap + 1e-6 < self.min_reverse_curve_straight_m:
+                    msg = (
+                        f"Reverse curve straight gap between {prev_curve_id} ({prev_curve_direction.value}) and "
+                        f"{curve_id} ({direction.value}) is {straight_gap:.2f}m, which is less than minimum "
+                        f"{self.min_reverse_curve_straight_m:.1f}m."
+                    )
+                    if validate_reverse_curve_gap:
+                        raise ValueError(msg)
+                    warnings.append(msg)
             self._record_tangent_point(
                 tangent_points=tangent_points,
                 critical_stations=critical_stations,
@@ -654,6 +678,9 @@ class AlignmentCurveCalculator:
                 )
             )
             last_exit_point = st_coord
+            prev_curve_direction = direction
+            prev_curve_id = curve_id
+            prev_curve_st_ch = ch_st
 
         # Final Straight Tangent to End Point (Strictly 2 Points)
         p_final = control_points[-1]

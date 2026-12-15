@@ -23,6 +23,31 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html, get_redoc_html
 
 from utils.logger import get_logger
+
+logger = get_logger("AlignmentService")
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Load key-value pairs from a local .env file without overriding existing env vars."""
+    if not env_path.is_file():
+        return
+    try:
+        with env_path.open("r", encoding="utf-8") as env_file:
+            for raw_line in env_file:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip("\"'")
+                if key and value:
+                    os.environ.setdefault(key, value)
+    except Exception as exc:
+        logger.warning("Failed to load .env from %s: %s", env_path, exc)
+
+
+_load_dotenv(_ROOT / ".env")
+
 from alignment_router import router as alignment_router
 from dtm_router import router as dtm_router
 from vertical_router import router as vertical_router
@@ -34,8 +59,6 @@ from brownfield.brownfield_router import (
     OUTPUTS_DIR as BROWNFIELD_OUTPUTS_DIR,
     router as brownfield_router,
 )
-
-logger = get_logger("AlignmentService")
 
 app = FastAPI(
     title="Railway Alignment, DTM & Greenfield Plan/Profile Service",

@@ -376,8 +376,6 @@ def _build_greenfield_session_config(
         bound_cfg["use_kml_boundary"] = False
 
     rail_cfg["gauge"] = pm.gauge or str(rail_cfg.get("gauge", "BG"))
-    if payload.track_type is not None:
-        rail_cfg["track_type"] = payload.track_type.value
 
     interval_m = float(payload.chainage_interval_m or align_cfg.get("chainage_interval", 20.0))
     align_cfg["start_chainage"] = float(start_ch)
@@ -545,6 +543,99 @@ def _collect_sheet_records(
     return db_records, sheet_items, version_dxf_url
 
 
+def _resolve_active_template(
+    repo: GreenfieldDBRepository,
+    payload: Any,
+    bundle: GreenfieldVersionBundle,
+    context_label: str,
+) -> Optional[Any]:
+    """Resolve LSectionSheetTemplate (payload -> DB by id -> DB default) and apply dynamic bands."""
+    active_template = getattr(payload, "template", None)
+    if active_template and isinstance(active_template, dict):
+        try:
+            from template_models import LSectionSheetTemplate
+            active_template = LSectionSheetTemplate.model_validate(active_template)
+        except Exception as t_err:
+            logger.warning("Could not model_validate payload.template (%s): %s", context_label, t_err)
+
+    if not active_template:
+        tpl_id = getattr(payload, "template_id", None)
+        try:
+            with repo._get_connection() as conn:
+                with conn.cursor() as cur:
+                    if tpl_id:
+                        cur.execute(
+                            """
+                            SELECT id, name, corridor_type, paper, sheet_width_mm, sheet_height_mm,
+                                   sidebar_width_mm, plan_viewport, profile_viewport, data_bands, sidebar, is_public, is_default
+                            FROM public.lsection_sheet_templates
+                            WHERE id = %s
+                            LIMIT 1;
+                            """,
+                            (tpl_id,),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT id, name, corridor_type, paper, sheet_width_mm, sheet_height_mm,
+                                   sidebar_width_mm, plan_viewport, profile_viewport, data_bands, sidebar, is_public, is_default
+                            FROM public.lsection_sheet_templates
+                            WHERE is_default = TRUE
+                            ORDER BY updated_at DESC
+                            LIMIT 1;
+                            """
+                        )
+                    row = cur.fetchone()
+                    if row:
+                        from template_models import LSectionSheetTemplate
+                        active_template = LSectionSheetTemplate(
+                            id=row[0],
+                            name=row[1],
+                            corridorType=row[2],
+                            paper=row[3],
+                            sheetWidthMm=float(row[4]),
+                            sheetHeightMm=float(row[5]),
+                            sidebarWidthMm=float(row[6]),
+                            planViewport=row[7],
+                            profileViewport=row[8],
+                            dataBands=row[9],
+                            sidebar=row[10],
+                            isPublic=bool(row[11]),
+                            isDefault=bool(row[12]),
+                        )
+                        logger.info(
+                            "Using LSectionSheetTemplate '%s' (%s) for %s",
+                            active_template.id,
+                            active_template.name,
+                            context_label,
+                        )
+        except Exception as tpl_ex:
+            logger.warning("Failed to fetch template '%s' (%s): %s", tpl_id, context_label, tpl_ex)
+
+    # Priority: explicit payload.custom_bands > existing template_db data_bands > Excel version band_headers
+    user_bands = getattr(payload, "custom_bands", None)
+    if not user_bands and active_template and not active_template.data_bands:
+        user_bands = bundle.version_meta.band_headers
+
+    if user_bands and active_template:
+        from template_models import DataBandItem
+        new_bands: list[DataBandItem] = []
+        for b in user_bands:
+            if isinstance(b, dict):
+                b_key = b.get("key") or b.get("id") or b.get("title", "").lower().replace(" ", "_")
+                b_lbl = b.get("label") or b.get("title") or b_key
+                b_h = float(b.get("heightMm") or b.get("height_mm") or 18.0)
+                b_en = bool(b.get("enabled", True))
+                new_bands.append(DataBandItem(key=b_key, label=b_lbl, heightMm=b_h, enabled=b_en))
+            elif isinstance(b, str):
+                new_bands.append(DataBandItem(key=b.lower().replace(" ", "_"), label=b, heightMm=18.0, enabled=True))
+        if new_bands:
+            active_template.data_bands = new_bands
+            logger.info("Configured %d dynamic survey bands from user/Excel inputs for %s", len(new_bands), context_label)
+
+    return active_template
+
+
 # ---------------------------------------------------------------------------
 # Background Worker Execution
 # ---------------------------------------------------------------------------
@@ -697,7 +788,13 @@ def _execute_greenfield_composite_job(
             topo_path=topo_local,
         )
 
-        active_template = _resolve_greenfield_template(repo, bundle, payload, job_id)
+        # Resolve dynamic L-Section sheet layout template
+        active_template = _resolve_active_template(
+            repo=repo,
+            payload=payload,
+            bundle=bundle,
+            context_label=f"job {job_id}",
+        )
 
         job_manager.emit_event(job_id, "status", {"progress_percent": 55})
         drawer = _create_composite_drawer(session_cfg, template=active_template)
@@ -836,7 +933,13 @@ async def preview_greenfield_composite_dxf(
         session_cfg["drawing"]["export_pdf"] = False
         session_cfg["drawing"]["preview_skip_sidebar"] = True
 
-        active_template = _resolve_greenfield_template(repo, bundle, payload, preview_id)
+        active_template = _resolve_active_template(
+            repo=repo,
+            payload=payload,
+            bundle=bundle,
+            context_label=f"preview {preview_id}",
+        )
+
         drawer = _create_composite_drawer(session_cfg, template=active_template)
         res_dict = drawer.generate_from_inputs(output_prefix=f"preview_{clean_version_id[:8]}")
         comp_res = res_dict.get("composite_result")

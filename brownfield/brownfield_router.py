@@ -137,25 +137,11 @@ def _collect_bundle_track_kmls(bundle: GreenfieldDBBundle) -> tuple[list[str], l
 
 
 def _merge_track_kmls(
-    payload: BrownfieldCompositeGenerateRequest,
+    _payload: BrownfieldCompositeGenerateRequest,
     bundle: GreenfieldDBBundle,
 ) -> tuple[list[str], list[str]]:
-    """Collect ordered existing and proposed KML URLs from request and DB metadata."""
-    existing = [u.strip() for u in payload.existing_kml_urls if u and u.strip()]
-    proposed = [u.strip() for u in payload.proposed_kml_urls if u and u.strip()]
-
-    for tk in payload.track_kmls:
-        _append_classified_kml(existing, proposed, tk.track_type or "", tk.kml_url or "")
-
-    db_ex, db_prop = _collect_bundle_track_kmls(bundle)
-    for url in db_ex:
-        if url not in existing:
-            existing.append(url)
-    for url in db_prop:
-        if url not in proposed:
-            proposed.append(url)
-
-    return existing, proposed
+    """Collect ordered existing and proposed KML URLs from DB metadata."""
+    return _collect_bundle_track_kmls(bundle)
 
 
 def _resolve_scope(
@@ -336,7 +322,7 @@ def _execute_brownfield_composite_job(
         if not active_template:
             active_template = _fetch_template(repo, payload.template_id)
 
-        scope = _resolve_scope(payload.brownfield_scope, active_template)
+        scope = _resolve_scope(None, active_template)
         existing_urls, proposed_urls = _merge_track_kmls(payload, bundle)
         validate_brownfield_kml_counts(BASE_CONFIG, scope.value, existing_urls, proposed_urls)
 
@@ -520,7 +506,7 @@ async def generate_brownfield_composite(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err)) from err
 
     payload.version_id = clean_id
-    scope = payload.brownfield_scope or BrownfieldScope.DOUBLING
+    scope = BrownfieldScope.DOUBLING
     job = brownfield_job_manager.create_job(clean_id, brownfield_scope=scope.value)
     task = asyncio.create_task(_run_brownfield_background_job(job.job_id, payload, request))
     _BACKGROUND_TASKS.add(task)

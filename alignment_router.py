@@ -47,6 +47,7 @@ try:
     from alignment.horizontal.pi_detector import detect_pis
     from alignment.horizontal.curve_solver import CurveDirection, HorizontalCurveSolver
     from alignment.horizontal.alignment_curve_calculator import AlignmentCurveCalculator, CalculatedAlignment
+    from alignment.horizontal.reverse_curve import solve_reverse_curve_between_tangents
 except ImportError:
     from utils.logger import get_logger
     from alignment_models import DetectCurvesResponse, DetectedCurveItem, PlanProfileResponse
@@ -54,6 +55,7 @@ except ImportError:
     from horizontal.pi_detector import detect_pis
     from horizontal.curve_solver import CurveDirection, HorizontalCurveSolver
     from horizontal.alignment_curve_calculator import AlignmentCurveCalculator, CalculatedAlignment
+    from horizontal.reverse_curve import solve_reverse_curve_between_tangents
 
 logger = get_logger("AlignmentServiceRouter")
 
@@ -492,9 +494,31 @@ class CalculateGeometryRequest(BaseModel):
     curve_specs: Optional[dict[str, dict[str, Any]]] = None
     start_chainage_m: float = 0.0
     auto_clamp_to_headroom: bool = True
+    validate_reverse_curve_gap: bool = True
+
+
+class SolveReverseCurveRequest(BaseModel):
+    """Request payload for fitting an S-curve (reverse curve) between two tangents."""
+
+    t1_start: Tuple[float, float]
+    t1_end: Tuple[float, float]
+    t2_start: Tuple[float, float]
+    t2_end: Tuple[float, float]
+    radius1_m: Optional[float] = None
+    degree1: Optional[float] = None
+    use_transition1: bool = True
+    transition_length1_m: Optional[float] = None
+    radius2_m: Optional[float] = None
+    degree2: Optional[float] = None
+    use_transition2: bool = True
+    transition_length2_m: Optional[float] = None
+    speed_kmh: Optional[float] = None
+    min_straight_m: Optional[float] = None
+    start_chainage_m: float = 0.0
 
 
 CalculateGeometryRequest.model_rebuild()
+SolveReverseCurveRequest.model_rebuild()
 
 
 @router.post("/api/v1/alignment-studio/calculate-geometry", status_code=status.HTTP_200_OK)
@@ -508,10 +532,46 @@ def calculate_geometry(request: CalculateGeometryRequest) -> dict[str, Any]:
             curve_specs=specs,
             start_chainage_m=request.start_chainage_m,
             auto_clamp_to_headroom=request.auto_clamp_to_headroom,
+            validate_reverse_curve_gap=request.validate_reverse_curve_gap,
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
     return _serialize_calculated_alignment(calculated, start_chainage_m=request.start_chainage_m)
+
+
+@router.post("/api/v1/alignment-studio/solve-reverse-curve", status_code=status.HTTP_200_OK)
+def solve_reverse_curve(request: SolveReverseCurveRequest) -> dict[str, Any]:
+    """Solve an opposite-direction reverse curve pair between two tangents with >= 50m straight gap."""
+    calc = AlignmentCurveCalculator()
+    try:
+        solved = solve_reverse_curve_between_tangents(
+            calc,
+            request.t1_start,
+            request.t1_end,
+            request.t2_start,
+            request.t2_end,
+            radius1_m=request.radius1_m,
+            degree1=request.degree1,
+            use_transition1=request.use_transition1,
+            transition_length1_m=request.transition_length1_m,
+            radius2_m=request.radius2_m,
+            degree2=request.degree2,
+            use_transition2=request.use_transition2,
+            transition_length2_m=request.transition_length2_m,
+            speed_kmh=request.speed_kmh,
+            min_straight_m=request.min_straight_m,
+            start_chainage_m=request.start_chainage_m,
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    payload = _serialize_calculated_alignment(solved["calculated"], start_chainage_m=request.start_chainage_m)
+    payload["control_points"] = solved["control_points"]
+    payload["pi1"] = solved["pi1"]
+    payload["pi2"] = solved["pi2"]
+    payload["straight_gap_m"] = solved["straight_gap_m"]
+    payload["min_required_gap_m"] = solved["min_required_gap_m"]
+    return payload
 
 

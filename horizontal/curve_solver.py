@@ -339,6 +339,8 @@ class HorizontalCurveSolver:
         degree_of_curve: Optional[float] = None,
         speed_kmh: Optional[float] = None,
         bound_transition: bool = False,
+        use_transition: bool = True,
+        transition_length_m: Optional[float] = None,
     ) -> RDSOHorizontalCurve:
         """
         Solves complete horizontal curve geometry.
@@ -379,16 +381,45 @@ class HorizontalCurveSolver:
             warnings.append(f"Cant excess ({ce:.1f}mm) exceeds limit ({self.max_cant_excess_mm:.1f}mm).")
 
         # In IR Curve calculation sheet (Cell O45), transition length uses effective Cd (<= 75mm) and operative speed
-        lt = self._compute_transition_length(
-            curve_id=curve_id,
-            radius_m=r,
-            speed_kmh=operative_speed,
-            ca_mm=ca_rounded,
-            cd_mm=effective_cd,
-            delta_deg=delta_deg,
-            delta_rad=delta_rad,
-            bound_transition=bound_transition,
-        )
+        if not use_transition:
+            lt = 0.0
+        elif transition_length_m is not None:
+            lt_val = float(transition_length_m)
+            if not math.isfinite(lt_val) or lt_val < 0.0:
+                raise ValueError(f"transition_length_m must be finite and >= 0; got {transition_length_m!r}.")
+            rdso_lt = self._compute_transition_length(
+                curve_id=curve_id,
+                radius_m=r,
+                speed_kmh=operative_speed,
+                ca_mm=ca_rounded,
+                cd_mm=effective_cd,
+                delta_deg=delta_deg,
+                delta_rad=delta_rad,
+                bound_transition=False,
+            )
+            if 0.0 < lt_val < rdso_lt:
+                warnings.append(
+                    f"Manual transition length Lt={lt_val:.1f}m is below RDSO recommended Lt={rdso_lt:.1f}m."
+                )
+            if bound_transition:
+                max_lt = self.max_transition_spiral_ratio * r * delta_rad
+                if lt_val > max_lt:
+                    warnings.append(
+                        f"Manual transition length Lt={lt_val:.1f}m exceeds deflection limit ({max_lt:.2f}m); bounded to {max_lt:.2f}m."
+                    )
+                    lt_val = max(0.0, round(max_lt, 2))
+            lt = lt_val
+        else:
+            lt = self._compute_transition_length(
+                curve_id=curve_id,
+                radius_m=r,
+                speed_kmh=operative_speed,
+                ca_mm=ca_rounded,
+                cd_mm=effective_cd,
+                delta_deg=delta_deg,
+                delta_rad=delta_rad,
+                bound_transition=bound_transition,
+            )
 
         # Shift S = Lt^2 / (24*R), Spiral Angle theta_s = Lt / (2*R), Tangent T = (R+S)*tan(delta/2) + Lt/2
         shift = (lt ** 2) / (24.0 * r) if lt > 0.0 else 0.0

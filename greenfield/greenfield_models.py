@@ -36,7 +36,6 @@ class GreenfieldCompositeGenerateRequest(GeometryBandStyles):
         json_schema_extra={
             "example": {
                 "version_id": "20d5f3c0-1111-4222-8333-444455556666",
-                "track_type": "single",
                 "chainage_interval_m": 20.0,
                 "generate_complete_profile": False,
                 "generate_sheet_drawings": True,
@@ -51,7 +50,6 @@ class GreenfieldCompositeGenerateRequest(GeometryBandStyles):
     )
     user_id: Optional[str] = Field(None, description="Optional UUID of requesting user for audit columns")
     output_prefix: Optional[str] = Field(None, description="Optional filename prefix for generated DXF/PDF sheets")
-    track_type: Optional[TrackType] = Field(None, description="Optional override: single or double track")
     chainage_interval_m: Optional[float] = Field(None, ge=5.0, le=100.0)
     start_chainage_m: Optional[float] = Field(None)
     end_chainage_m: Optional[float] = Field(None)

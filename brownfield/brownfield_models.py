@@ -77,27 +77,22 @@ class TrackKmlInput(BaseModel):
 class BrownfieldCompositeGenerateRequest(GeometryBandStyles):
     """Request payload to generate Brownfield Composite Plan & L-Section sheets from DB."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(
+        extra="ignore",
+        json_schema_extra={
+            "example": {
+                "version_id": "20d5f3c0-1111-4222-8333-444455556666",
+                "chainage_interval_m": 20.0,
+                "generate_complete_profile": False,
+                "generate_sheet_drawings": True,
+                "export_pdf": False,
+            }
+        },
+    )
 
     version_id: str = Field(..., description="UUID of lsection_versions row to generate")
-    brownfield_scope: Optional[BrownfieldScope] = Field(
-        None,
-        description="doubling | tripling | third_line | quadrupling | fourth_line; auto-detected from template if omitted",
-    )
     user_id: Optional[str] = Field(None, description="Optional UUID of requesting user for audit columns")
     output_prefix: Optional[str] = Field(None, description="Optional filename prefix for generated DXF/PDF sheets")
-    existing_kml_urls: list[str] = Field(
-        default_factory=list,
-        description="Ordered existing track KMLs: [Existing] for doubling, [UP, DN] for tripling/quadrupling",
-    )
-    proposed_kml_urls: list[str] = Field(
-        default_factory=list,
-        description="Ordered proposed track KMLs: [2nd/3rd] for doubling/tripling, [3rd, 4th] for quadrupling",
-    )
-    track_kmls: list[TrackKmlInput] = Field(
-        default_factory=list,
-        description="Alternative typed track KML list (merged with existing_kml_urls / proposed_kml_urls)",
-    )
     chainage_interval_m: Optional[float] = Field(None, ge=5.0, le=100.0)
     start_chainage_m: Optional[float] = Field(None)
     end_chainage_m: Optional[float] = Field(None)

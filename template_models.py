@@ -301,6 +301,35 @@ class LSectionSheetTemplate(GeometryBandStyles):
                 f"exceeds sheet width ({self.sheet_width_mm} mm)"
             )
 
+        # Vertical boundary & non-overlap checks (top-down coordinates)
+        plan_bottom = self.plan_viewport.y + self.plan_viewport.h
+        profile_bottom = self.profile_viewport.y + self.profile_viewport.h
+
+        if plan_bottom > self.sheet_height_mm:
+            raise ValueError(
+                f"plan_viewport vertical boundary ({plan_bottom} mm) "
+                f"exceeds sheet height ({self.sheet_height_mm} mm)"
+            )
+
+        if profile_bottom > self.sheet_height_mm:
+            raise ValueError(
+                f"profile_viewport vertical boundary ({profile_bottom} mm) "
+                f"exceeds sheet height ({self.sheet_height_mm} mm)"
+            )
+
+        if plan_bottom > self.profile_viewport.y:
+            raise ValueError(
+                f"plan_viewport bottom ({plan_bottom} mm) overlaps "
+                f"profile_viewport top ({self.profile_viewport.y} mm)"
+            )
+
+        total_bands_h = self.calculate_total_bands_height_mm()
+        if total_bands_h > 0 and (profile_bottom + total_bands_h) > self.sheet_height_mm:
+            raise ValueError(
+                f"profile_viewport + enabled data_bands ({profile_bottom + total_bands_h} mm) "
+                f"exceeds sheet height ({self.sheet_height_mm} mm)"
+            )
+
         return self
 
     def get_enabled_bands(self) -> List[DataBandItem]:

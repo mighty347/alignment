@@ -217,13 +217,11 @@ class Earthwork:
         start_ch: float,
         end_ch: float,
         scale_factor: float,
-        *,
-        proposed_on_both_sides: bool = False,
     ) -> tuple[
         list[tuple[float, float]], list[tuple[float, float]],
         list[list[tuple[float, float]]], list[ProposedRowLabel],
     ]:
-        """Trace existing limits and any proposed widening on the requested sides."""
+        """Trace both existing limits and the upper edge where additional land is required."""
         if row_df.empty:
             return [], [], [], []
         reference = row_df["chainage"].to_numpy(dtype=float)
@@ -247,8 +245,7 @@ class Earthwork:
         upper: list[tuple[float, float]] = []
         proposed_runs: list[list[tuple[float, float]]] = []
         labels: list[ProposedRowLabel] = []
-        proposed_sides = (1, -1) if proposed_on_both_sides else (1,)
-        active_runs: list[list[tuple[float, float]]] = []
+        active_run = None
         active_label = None
         previous_idx = indices[0]
         for i, (station, idx) in enumerate(zip(stations, indices)):
@@ -271,23 +268,21 @@ class Earthwork:
             lower.append(offset(-existing_width))
             upper.append(offset(existing_width))
 
-            if active_runs and (additional_widths[idx] <= 0 or proposed_width != previous_proposed):
-                for side, run in zip(proposed_sides, active_runs):
-                    run.append(offset(side * previous_proposed))
+            if active_run is not None and (additional_widths[idx] <= 0 or proposed_width != previous_proposed):
+                active_run.append(offset(previous_proposed))
                 active_label = None
             if additional_widths[idx] > 0:
-                if not active_runs:
-                    active_runs = [[] for _ in proposed_sides]
-                    proposed_runs.extend(active_runs)
-                for side, run in zip(proposed_sides, active_runs):
-                    run.append(offset(side * proposed_width))
-                # Keep one label per width change by placing it on the upper boundary.
+                if active_run is None:
+                    active_run = []
+                    proposed_runs.append(active_run)
+                proposed_point = offset(proposed_width)
+                active_run.append(proposed_point)
                 if active_label is None:
                     active_label = ProposedRowLabel(float(proposed_width))
                     labels.append(active_label)
-                active_label.positions.append((*active_runs[0][-1], heading))
+                active_label.positions.append((*proposed_point, heading))
             else:
-                active_runs = []
+                active_run = None
             previous_idx = idx
 
         return lower, upper, proposed_runs, labels

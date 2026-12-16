@@ -4032,7 +4032,6 @@ class PlanDrawer:
 
                 lower, upper, proposed_runs, labels = Earthwork.trace_row_schedule(
                     row_df, get_row_pos, row_start_ch, row_end_ch, scale_factor,
-                    proposed_on_both_sides=self._is_brownfield_mode(),
                 )
                 styled = use_existing or any(
                     key in row_df and row_df[key].notna().any() for key in ("existing_la", "proposed_la")

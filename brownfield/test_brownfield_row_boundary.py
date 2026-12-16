@@ -47,26 +47,22 @@ def test_composite_draws_saved_row_widths_with_earthwork_fallback_disabled(tmp_p
         existing_row_line=LineString([(0.0, 5.0), (200.0, 5.0)]),
     )
 
-    lower, upper, proposed_upper, proposed_lower = msp.query('LWPOLYLINE[layer=="RAILWAY_BOUNDARY"]')
-    assert all(edge.dxf.linetype == "ROW_DASHDOT" for edge in (lower, upper, proposed_upper, proposed_lower))
+    lower, upper, proposed = msp.query('LWPOLYLINE[layer=="RAILWAY_BOUNDARY"]')
+    assert lower.dxf.linetype == upper.dxf.linetype == proposed.dxf.linetype == "ROW_DASHDOT"
     assert lower.dxf.color == upper.dxf.color == drawer.plan_drawer.COL_WHITE
-    assert proposed_upper.dxf.color == proposed_lower.dxf.color == drawer.plan_drawer.COL_RED
+    assert proposed.dxf.color == drawer.plan_drawer.COL_RED
     pattern_tags = msp.doc.linetypes.get("ROW_DASHDOT").pattern_tags.tags
     assert [tag.value for tag in pattern_tags if tag.code == 49] == [37.5, -6.25, 6.25, -6.25]
     np.testing.assert_allclose(lower.get_points("xy"), [(90.0, 110.0), (290.0, 110.0)])
     np.testing.assert_allclose(upper.get_points("xy"), [(90.0, 130.0), (290.0, 130.0)])
-    np.testing.assert_allclose(proposed_upper.get_points("xy"), [
+    np.testing.assert_allclose(proposed.get_points("xy"), [
         (90, 145), (170, 145), (170, 154), (250, 154), (250, 146), (290, 146),
-    ])
-    np.testing.assert_allclose(proposed_lower.get_points("xy"), [
-        (90, 95), (170, 95), (170, 86), (250, 86), (250, 94), (290, 94),
     ])
     labels = msp.query('TEXT[layer=="RAILWAY_BOUNDARY_TEXT"]')
     assert [e.dxf.text for e in labels] == ["25 m", "34 m", "26 m"]
     assert all(e.dxf.color == drawer.plan_drawer.COL_RED for e in labels)
     drawer._apply_modelspace_scaling(msp)
-    assert proposed_upper.dxf.ltscale == proposed_lower.dxf.ltscale
-    assert proposed_upper.dxf.ltscale == pytest.approx(drawer.config["drawing"]["modelspace_scale_factor"])
+    assert proposed.dxf.ltscale == pytest.approx(drawer.config["drawing"]["modelspace_scale_factor"])
 
 
 def test_proposed_width_changes_at_saved_chainages_and_labels_each_sum_once():
@@ -76,14 +72,10 @@ def test_proposed_width_changes_at_saved_chainages_and_labels_each_sum_once():
         "desired_la": [25, 20, 20, 20, 18, 18, 18, 60],
         "proposed_la": [25, 30, 0, 20, 15, np.nan, 28, 70],
     })
-    lower, upper, proposed, labels = Earthwork.trace_row_schedule(
-        schedule, lambda ch: (ch, 0, 0), 9420, 9780, 1, proposed_on_both_sides=True,
-    )
+    lower, upper, proposed, labels = Earthwork.trace_row_schedule(schedule, lambda ch: (ch, 0, 0), 9420, 9780, 1)
     assert [label.width_m for label in labels] == [50, 40, 33, 46]
     assert [(run[0], run[-1]) for run in proposed] == [
-        ((9420, 50), (9460, 50)), ((9420, -50), (9460, -50)),
-        ((9500, 40), (9700, 33)), ((9500, -40), (9700, -33)),
-        ((9760, 46), (9780, 46)), ((9760, -46), (9780, -46)),
+        ((9420, 50), (9460, 50)), ((9500, 40), (9700, 33)), ((9760, 46), (9780, 46)),
     ]
     assert (9640, -20) in lower and (9640, -18) in lower
     assert (9480, 20) in upper and (9730, 18) in upper

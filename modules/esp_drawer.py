@@ -1911,6 +1911,8 @@ class ESPDrawer:
         """Normalize a band key/header for matching raw profile_df columns."""
         return re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
 
+    _TRACK_CENTER_KEYS = ("trackcenter", "trackcenterm", "trackcentre", "trackcentrem", "tc")
+
     @classmethod
     def _resolve_custom_profile_column(
         cls,
@@ -1938,8 +1940,8 @@ class ESPDrawer:
                 if profile_df[col].notna().any():
                     return col
 
-        if cls._normalize_band_key(key).replace("_", "") in ("trackcenter", "trackcentre"):
-            for alias in ("trackcenter", "trackcenterm", "trackcentre", "trackcentrem", "tc"):
+        if cls._normalize_band_key(key).replace("_", "") in cls._TRACK_CENTER_KEYS:
+            for alias in cls._TRACK_CENTER_KEYS:
                 if alias in flat_map and profile_df[flat_map[alias]].notna().any():
                     return flat_map[alias]
         return None
@@ -2737,8 +2739,12 @@ class ESPDrawer:
             else:
                 custom_col = self._resolve_custom_profile_column(profile_df, k, lbl)
                 if custom_col is not None:
+                    is_track_center = any(
+                        self._normalize_band_key(name).replace("_", "") in self._TRACK_CENTER_KEYS
+                        for name in (k, custom_col)
+                    )
                     ordered_bands.append({
-                        "id": "custom",
+                        "id": "track_center" if is_track_center else "custom",
                         "source_col": custom_col,
                         "label": lbl,
                         "color": self.COL_BLACK,
@@ -2894,18 +2900,24 @@ class ESPDrawer:
         else:
             ch_20m = chainages.copy()
 
-        def _interp_to_20m(arr: np.ndarray) -> np.ndarray:
-            if len(ch_20m) == 0 or len(chainages) == 0 or len(arr) == 0:
+        def _interp_to_20m(
+            arr: np.ndarray,
+            source_chainages: np.ndarray = chainages,
+            *,
+            extend_start: bool = True,
+        ) -> np.ndarray:
+            if len(ch_20m) == 0 or len(source_chainages) == 0 or len(arr) == 0:
                 return np.full(len(ch_20m), np.nan, dtype=float)
-            valid_m = np.isfinite(chainages) & np.isfinite(arr)
+            valid_m = np.isfinite(source_chainages) & np.isfinite(arr)
             if not np.any(valid_m):
                 return np.full(len(ch_20m), np.nan, dtype=float)
-            ch_v = chainages[valid_m]
+            ch_v = source_chainages[valid_m]
             arr_v = arr[valid_m]
             order = np.argsort(ch_v)
             ch_v = ch_v[order]
             arr_v = arr_v[order]
-            return np.interp(ch_20m, ch_v, arr_v, left=float(arr_v[0]), right=np.nan)
+            left_value = float(arr_v[0]) if extend_start else np.nan
+            return np.interp(ch_20m, ch_v, arr_v, left=left_value, right=np.nan)
 
         egl_20 = _interp_to_20m(egl)
         fl_20 = _interp_to_20m(fl)
@@ -2994,6 +3006,16 @@ class ESPDrawer:
                 self._draw_row_values(msp, ch_20m, diff_20, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "prl":
                 self._draw_row_values(msp, ch_20m, prl_20, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
+            elif b_id == "track_center" and profile_df is not None and "chainage_m" in profile_df.columns:
+                # Read the original stations before the configured chainage filter removes them.
+                source_chainages = pd.to_numeric(profile_df["chainage_m"], errors="coerce").to_numpy(
+                    dtype=float, na_value=np.nan,
+                )
+                track_centers = pd.to_numeric(profile_df[band["source_col"]], errors="coerce").to_numpy(
+                    dtype=float, na_value=np.nan,
+                )
+                track_centers_20 = _interp_to_20m(track_centers, source_chainages, extend_start=False)
+                self._draw_row_values(msp, ch_20m, track_centers_20, origin_x, row_cy, band["color"], start_ch=start_ch)
             elif b_id == "pfl":
                 self._draw_row_values(msp, ch_20m, fl_20, origin_x, row_cy, self.COL_RED, fmt="{:.3f}", start_ch=start_ch)
             elif b_id == "erl":

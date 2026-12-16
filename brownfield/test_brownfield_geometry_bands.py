@@ -101,6 +101,39 @@ def test_greenfield_keeps_generic_geometry_bands(geometry_config):
     assert [b["id"] for b in bands if b["is_geom"]] == ["vgeom", "hgeom"]
 
 
+def test_track_centre_labels_follow_the_same_stations_as_proposed_rail():
+    template = LSectionSheetTemplate.model_validate({
+        "id": "track-centre", "name": "Track centre template", "corridorType": "doubling",
+        "dataBands": [
+            {"key": "track_center", "label": "Track Centre"},
+            {"key": "prl", "label": "Proposed Rail Level"},
+            {"key": "survey_note", "label": "Survey Note"},
+        ],
+    })
+    drawer = ESPDrawer({"chainage": {"interval_m": 25.0}}, template=template)
+    chainages = np.arange(0.0, 101.0, 20.0)
+    levels = np.full_like(chainages, 100.0)
+    profile = pd.DataFrame({
+        "chainage_m": chainages,
+        "trackCenter": ["5.300", "5.400", None, "5.600", "5.700", "5.800"],
+        "survey_note": [f"NOTE {index}" for index in range(len(chainages))],
+    })
+
+    drawing = ezdxf.new().modelspace()
+    drawer._draw_data_rows(
+        drawing, chainages, levels, levels, 100.0, 100.0, 20.0, 45.0, 180.0, profile_df=profile,
+    )
+
+    custom_texts = list(drawing.query('TEXT[layer=="DATA_BLACK"]'))
+    track_centres = [entity for entity in custom_texts if not entity.dxf.text.startswith("NOTE")]
+    proposed_rail = list(drawing.query('TEXT[layer=="DATA_RED"]'))
+    assert [entity.dxf.text for entity in track_centres] == ["5.300", "5.400", "5.500", "5.600", "5.700", "5.800"]
+    assert [entity.dxf.align_point.x for entity in track_centres] == [
+        entity.dxf.align_point.x for entity in proposed_rail
+    ]
+    assert [entity.dxf.text for entity in custom_texts if entity.dxf.text.startswith("NOTE")] == ["NOTE 0", "NOTE 5"]
+
+
 @pytest.mark.parametrize(
     ("length", "template_size", "expected_size"),
     [

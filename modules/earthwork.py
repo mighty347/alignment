@@ -16,6 +16,7 @@ Author   : Railway ESP Generator
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,13 @@ class EarthworkResult:
     """
     profile_dataframe: pd.DataFrame
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ProposedRowLabel:
+    """Label candidates along one stretch with the same proposed boundary width."""
+    width_m: float
+    positions: list[tuple[float, float, float]] = field(default_factory=list)
 
 
 class Earthwork:
@@ -121,7 +129,7 @@ class Earthwork:
     def load_row_excel(self, excel_path: Path | str | None = None) -> pd.DataFrame | None:
         """Load Right-Of-Way (ROW) boundary schedule from Row_Excel.xlsx.
 
-        Extracts only the 'Chainage' and 'Desired LA' columns.
+        Reads 'Chainage', 'Desired LA', and optional existing and proposed offsets.
 
         Args:
             excel_path: Optional explicit path to Row_Excel.xlsx.
@@ -180,12 +188,15 @@ class Earthwork:
                 )
                 return None
 
-            df_clean = df_raw[[ch_col, la_col]].dropna().copy()
-            df_clean[ch_col] = pd.to_numeric(df_clean[ch_col], errors="coerce")
-            df_clean[la_col] = pd.to_numeric(df_clean[la_col], errors="coerce")
-            df_clean = df_clean.dropna()
-
-            df_clean = df_clean.rename(columns={ch_col: "chainage", la_col: "desired_la"})
+            df_clean = pd.DataFrame({
+                "chainage": pd.to_numeric(df_raw[ch_col], errors="coerce"),
+                "desired_la": pd.to_numeric(df_raw[la_col], errors="coerce"),
+            })
+            for source, target in (("Existing LA", "existing_la"), ("Proposed LA", "proposed_la")):
+                if source in df_raw:
+                    widths = pd.to_numeric(df_raw[source], errors="coerce")
+                    df_clean[target] = widths.where(widths.between(0, math.inf, inclusive="left"))
+            df_clean = df_clean.dropna(subset=["chainage", "desired_la"])
             df_clean = df_clean.sort_values("chainage").drop_duplicates("chainage").reset_index(drop=True)
 
             self.logger.info(
@@ -198,6 +209,88 @@ class Earthwork:
         except Exception as exc:
             self.logger.warning("Error reading ROW Excel %s: %s", target_p, exc)
             return None
+
+    @staticmethod
+    def trace_row_schedule(
+        row_df: pd.DataFrame,
+        get_paper_pos: Any,
+        start_ch: float,
+        end_ch: float,
+        scale_factor: float,
+        *,
+        proposed_on_both_sides: bool = False,
+    ) -> tuple[
+        list[tuple[float, float]], list[tuple[float, float]],
+        list[list[tuple[float, float]]], list[ProposedRowLabel],
+    ]:
+        """Trace existing limits and any proposed widening on the requested sides."""
+        if row_df.empty:
+            return [], [], [], []
+        reference = row_df["chainage"].to_numpy(dtype=float)
+        lo, hi = max(start_ch, reference[0]), min(end_ch, reference[-1])
+        if hi <= lo:
+            return [], [], [], []
+
+        stations = np.unique(np.concatenate((
+            np.arange(lo, hi, 5.0), reference[(reference > lo) & (reference < hi)], [hi],
+        )))
+        indices = np.searchsorted(reference, stations, side="right") - 1
+        desired = row_df["desired_la"]
+        existing = row_df.get("existing_la", desired).fillna(desired)
+        additional = row_df.get("proposed_la", pd.Series(0.0, index=row_df.index)).fillna(0)
+        styled = any(key in row_df and row_df[key].notna().any() for key in ("existing_la", "proposed_la"))
+        combined = (existing + additional).round(9)
+        existing_widths = existing.to_numpy(dtype=float)
+        proposed_widths = combined.to_numpy(dtype=float)
+        additional_widths = additional.to_numpy(dtype=float)
+        lower: list[tuple[float, float]] = []
+        upper: list[tuple[float, float]] = []
+        proposed_runs: list[list[tuple[float, float]]] = []
+        labels: list[ProposedRowLabel] = []
+        proposed_sides = (1, -1) if proposed_on_both_sides else (1,)
+        active_runs: list[list[tuple[float, float]]] = []
+        active_label = None
+        previous_idx = indices[0]
+        for i, (station, idx) in enumerate(zip(stations, indices)):
+            at_end = i == len(stations) - 1
+            if styled and at_end:
+                # The next width takes effect on the next sheet.
+                idx = previous_idx
+            px, py, heading = get_paper_pos(float(station))
+            nx = -math.sin(heading) * scale_factor
+            ny = math.cos(heading) * scale_factor
+            existing_width, previous_existing = existing_widths[idx], existing_widths[previous_idx]
+            proposed_width, previous_proposed = proposed_widths[idx], proposed_widths[previous_idx]
+
+            def offset(distance: float) -> tuple[float, float]:
+                return px + distance * nx, py + distance * ny
+
+            if existing_width != previous_existing:
+                lower.append(offset(-previous_existing))
+                upper.append(offset(previous_existing))
+            lower.append(offset(-existing_width))
+            upper.append(offset(existing_width))
+
+            if active_runs and (additional_widths[idx] <= 0 or proposed_width != previous_proposed):
+                for side, run in zip(proposed_sides, active_runs):
+                    run.append(offset(side * previous_proposed))
+                active_label = None
+            if additional_widths[idx] > 0:
+                if not active_runs:
+                    active_runs = [[] for _ in proposed_sides]
+                    proposed_runs.extend(active_runs)
+                for side, run in zip(proposed_sides, active_runs):
+                    run.append(offset(side * proposed_width))
+                # Keep one label per width change by placing it on the upper boundary.
+                if active_label is None:
+                    active_label = ProposedRowLabel(float(proposed_width))
+                    labels.append(active_label)
+                active_label.positions.append((*active_runs[0][-1], heading))
+            else:
+                active_runs = []
+            previous_idx = idx
+
+        return lower, upper, proposed_runs, labels
 
     def compute_boundary_profile_from_row_excel(
         self,

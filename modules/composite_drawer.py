@@ -55,7 +55,7 @@ import numpy as np
 import pandas as pd
 from shapely.geometry import LineString
 
-from modules.plan_drawer import PlanDrawer, PlanResult
+from modules.plan_drawer import PlanDrawer, PlanResult, ROW_DASHDOT
 from modules.lsection_drawer import LSectionDrawer, LSectionResult
 from modules.esp_drawer import ESPDrawer
 from utils.logger import get_logger
@@ -294,6 +294,8 @@ class CompositeDrawer:
             for entity in list(msp):
                 try:
                     entity.transform(mat)
+                    if entity.dxftype() == "LWPOLYLINE" and entity.dxf.linetype == ROW_DASHDOT:
+                        entity.dxf.ltscale *= scale_factor
                 except Exception as exc:
                     self.logger.debug("Skipping scaling for entity %s: %s", entity.dxftype(), exc)
 
@@ -495,6 +497,8 @@ class CompositeDrawer:
             dxf_paths: list[Path] = []
             sheets_meta: list[dict[str, Any]] = []
             brownfield = self.config.get("project", {}).get("mode") == "brownfield"
+            existing_tracks = getattr(brownfield_tracks, "existing_tracks", ())
+            existing_row_line = existing_tracks[0].alignment.alignment_line if existing_tracks else None
 
             def _render_composite_chunk(start_ch: float, end_ch: float, sheet_index: int, total_sheets: int, dxf_sheet_path: Path) -> dict[str, Any]:
                 mask = (profile_df["chainage_m"] >= start_ch - 0.01) & (profile_df["chainage_m"] <= end_ch + 0.01)
@@ -727,6 +731,7 @@ class CompositeDrawer:
                     epsg_code=align_epsg,
                     align_res=align_res,
                     align_start_ch=base_start_ch,
+                    existing_row_line=existing_row_line,
                 )
 
                 # ── 2b. Render Brownfield Multi-Track Plan & Profile Overlays ──

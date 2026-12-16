@@ -46,10 +46,14 @@ from pyproj import Transformer
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
 from modules.bridge_callout_formatter import format_brownfield_bridge_lines, normalize_brownfield_bridge_label
-from modules.earthwork import Earthwork
+from modules.earthwork import Earthwork, ProposedRowLabel
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Qazigund ROW legend and plan share a 6:1:1:1 dash pattern at 1:5000.
+ROW_DASHDOT = "ROW_DASHDOT"
+ROW_DASHDOT_PATTERN_M = [56.25, 37.5, -6.25, 6.25, -6.25]
 
 
 class PlanDrawerError(Exception):
@@ -2483,7 +2487,7 @@ class PlanDrawer:
 
         # 2b. Draw Railway Boundary (Right-Of-Way)
         if self.config.get("railway_boundary", {}).get("enabled", True):
-            self._draw_railway_boundary(
+            row_labels = self._draw_railway_boundary(
                 msp=msp,
                 get_pos_fn=get_paper_pos,
                 start_ch=start_ch,
@@ -2494,6 +2498,8 @@ class PlanDrawer:
                 valign_res=vip_df,
                 collision_mgr=collision_mgr,
             )
+            if row_labels:
+                self._draw_row_labels(msp, row_labels, anno_scale, collision_mgr)
 
         # 3. Draw Track Callouts
         # Curve Callouts (Apex detail boxes & Tangent Point Flags)
@@ -2888,6 +2894,7 @@ class PlanDrawer:
         epsg_code: Optional[str] = None,
         align_res: Optional[Any] = None,
         align_start_ch: Optional[float] = None,
+        existing_row_line: Optional[LineString] = None,
     ) -> Optional[Any]:
         """Render the 2D Plan View (track centerline, 100m ticks, curve callouts, table, north arrow, topo layer)
         onto the top section of a shared composite DXF sheet.
@@ -3242,8 +3249,9 @@ class PlanDrawer:
         vip_df = self._resolve_vip_df(vip_df, valign_res)
 
         # Draw Railway Boundary (Right-Of-Way) only when explicitly enabled
+        row_labels = None
         if self.config.get("railway_boundary", {}).get("enabled", False):
-            self._draw_railway_boundary(
+            row_labels = self._draw_railway_boundary(
                 msp=msp,
                 get_pos_fn=_get_pos,
                 start_ch=start_ch,
@@ -3255,6 +3263,9 @@ class PlanDrawer:
                 coord_transform_fn=transform_comp,
                 line_geom=reconstructed_line,
                 collision_mgr=collision_mgr,
+                clip_bounds=(origin_x, origin_x + draw_len_mm, plan_bot_y, plan_top_y),
+                existing_row_line=existing_row_line,
+                existing_row_start_ch=align_start_ch,
             )
 
         # Draw Curve Callouts & Tangent Point Flags
@@ -3383,6 +3394,9 @@ class PlanDrawer:
             )
 
         # Plan View Header (Station direction arrows, Underlined PLAN title, and North Arrow)
+        if row_labels:
+            # Let the tables and callouts keep their positions.
+            self._draw_row_labels(msp, row_labels, 1.0, collision_mgr)
         from_st = self.config.get("project", {}).get("from_station", "KANTI")
         to_st = self.config.get("project", {}).get("to_station", "EGRA")
         self._draw_plan_view_header(
@@ -3840,6 +3854,38 @@ class PlanDrawer:
                 collision_mgr=collision_mgr,
             )
 
+    def _draw_row_labels(
+        self, msp: Any, runs: list[ProposedRowLabel],
+        anno_scale: float, collision_mgr: PlanTextCollisionManager,
+    ) -> None:
+        """Label each visible positive proposed width while avoiding other plan text."""
+        cfg = self.config.get("railway_boundary", {})
+        layer = str(cfg.get("layer_text", "RAILWAY_BOUNDARY_TEXT"))
+        height = float(cfg.get("text_height_mm", 2.0)) * anno_scale
+        if layer not in msp.doc.layers:
+            msp.doc.layers.add(layer, color=self.COL_RED)
+        for run in runs:
+            value = f"{run.width_m:.9f}".rstrip("0").rstrip(".")
+            label = f"{value} m"
+            width = self._calc_text_width(label, height, 1.25)
+            positions = run.positions
+            mid = len(positions) // 2
+            # Try the middle first and move along the same red edge if obstructed.
+            for i in sorted(range(len(positions)), key=lambda k: abs(k - mid)):
+                x, y, heading = positions[i]
+                x -= math.sin(heading) * height
+                y += math.cos(heading) * height
+                angle = (math.degrees(heading) + 90.0) % 180.0 - 90.0
+                rect = collision_mgr.estimate_text_box(x, y, width, height, angle, "MIDDLE_CENTER")
+                if not collision_mgr.is_clear(rect):
+                    continue
+                msp.add_text(label, dxfattribs={
+                    "layer": layer, "color": self.COL_RED, "height": height,
+                    "rotation": angle, "style": "ESP_STYLE",
+                }).set_placement((x, y), align=TextEntityAlignment.MIDDLE_CENTER)
+                collision_mgr.register_box(rect)
+                break
+
     def _draw_railway_boundary(
         self,
         msp: Any,
@@ -3854,7 +3900,10 @@ class PlanDrawer:
         kml_source: Optional[Path | str] = None,
         line_geom: Optional[LineString] = None,
         collision_mgr: Optional[PlanTextCollisionManager] = None,
-    ) -> None:
+        clip_bounds: Optional[tuple[float, float, float, float]] = None,
+        existing_row_line: Optional[LineString] = None,
+        existing_row_start_ch: float = 0.0,
+    ) -> Optional[list[ProposedRowLabel]]:
         """Render Railway Boundary (ROW) from KML/KMZ survey or dynamic RDSO schedule."""
         bound_cfg = self.config.get("railway_boundary", {})
         use_kml = bool(bound_cfg.get("use_kml_boundary", True))
@@ -3953,7 +4002,62 @@ class PlanDrawer:
                                     collision_mgr=collision_mgr,
                                 )
 
-        if not drawn_from_kml and bool(bound_cfg.get("allow_earthwork_fallback", False)):
+        if drawn_from_kml:
+            return
+
+        row_path = self.config.get("paths", {}).get("row_excel_path")
+        if row_path and bound_cfg.get("use_row_excel", False):
+            row_df = Earthwork(self.config).load_row_excel(row_path)
+            if row_df is not None and not row_df.empty:
+                row_df = row_df[np.isfinite(row_df["chainage"]) & row_df["desired_la"].between(0, math.inf, inclusive="left")]
+                row_start_ch, row_end_ch = start_ch, end_ch
+                get_row_pos = get_pos_fn
+                use_existing = (
+                    existing_row_line is not None and existing_row_line.length > 0 and coord_transform_fn is not None
+                )
+                if use_existing:
+                    length_m = existing_row_line.length
+                    row_start_ch = max(start_ch, existing_row_start_ch)
+                    row_end_ch = min(end_ch, existing_row_start_ch + length_m)
+
+                    def get_row_pos(chainage: float) -> tuple[float, float, float]:
+                        distance = min(length_m, max(0.0, chainage - existing_row_start_ch))
+                        point = existing_row_line.interpolate(distance)
+                        before = existing_row_line.interpolate(max(0.0, distance - 0.5))
+                        after = existing_row_line.interpolate(min(length_m, distance + 0.5))
+                        x, y = coord_transform_fn(point.x, point.y)
+                        bx, by = coord_transform_fn(before.x, before.y)
+                        ax, ay = coord_transform_fn(after.x, after.y)
+                        return x, y, math.atan2(ay - by, ax - bx)
+
+                lower, upper, proposed_runs, labels = Earthwork.trace_row_schedule(
+                    row_df, get_row_pos, row_start_ch, row_end_ch, scale_factor,
+                    proposed_on_both_sides=self._is_brownfield_mode(),
+                )
+                styled = use_existing or any(
+                    key in row_df and row_df[key].notna().any() for key in ("existing_la", "proposed_la")
+                )
+                linetype = ROW_DASHDOT if styled else "RAILWAY_ROW"
+                if styled and linetype not in msp.doc.linetypes:
+                    msp.doc.linetypes.add(linetype, pattern=ROW_DASHDOT_PATTERN_M, description="Railway land boundary")
+
+                def draw_edge(points, color):
+                    for part in self._clip_paper_pts_to_bounds(points, clip_bounds):
+                        if len(part) >= 2:
+                            msp.add_lwpolyline(part, dxfattribs={
+                                "layer": "RAILWAY_BOUNDARY", "color": color, "lineweight": 25,
+                                "linetype": linetype, "flags": 128,
+                                "ltscale": scale_factor if styled else 1.0,
+                            })
+
+                draw_edge(lower, self.COL_WHITE)
+                if upper != lower:
+                    draw_edge(upper, self.COL_WHITE)
+                for run in proposed_runs:
+                    draw_edge(run, self.COL_RED)
+                return labels if show_labels else None
+
+        if bool(bound_cfg.get("allow_earthwork_fallback", False)):
             ew = Earthwork(self.config)
             p_df = getattr(valign_res, "profile_dataframe", None) if valign_res is not None else None
             bound_left_pts, bound_right_pts, transitions = ew.generate_stepped_boundary_geometry(

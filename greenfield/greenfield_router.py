@@ -231,20 +231,32 @@ def _stage_bundle_dataframes(
         bundle.band_points_df.to_csv(lsec_csv, index=False)
         staged["lsection_excel_path"] = str(lsec_csv)
 
-        row_col = next(
-            (
-                col
-                for col in ["landRequirement", "land_requirement", "desired_la", "desiredLa", "desired_land", "Desired LA"]
-                if col in bundle.band_points_df.columns
-            ),
-            None,
-        )
-        if row_col is not None and "chainage_m" in bundle.band_points_df.columns:
-            row_df = pd.DataFrame({
-                "Chainage": pd.to_numeric(bundle.band_points_df["chainage_m"], errors="coerce"),
-                "Desired LA": pd.to_numeric(bundle.band_points_df[row_col], errors="coerce"),
-            }).dropna()
-            row_df = row_df[row_df["Desired LA"] >= 0].sort_values("Chainage").drop_duplicates("Chainage")
+        row_widths = {}
+        for heading, aliases in (
+            ("Desired LA", ("landRequirement", "land_requirement", "desired_la", "desiredLa", "desired_land", "Desired LA")),
+            ("Existing LA", ("existingLandRequirement", "existing_land_requirement")),
+            ("Proposed LA", ("proposedLandRequirement", "proposed_land_requirement")),
+        ):
+            source = next((col for col in aliases if col in bundle.band_points_df), None)
+            if source is not None:
+                width = pd.to_numeric(bundle.band_points_df[source], errors="coerce")
+                row_widths[heading] = width.where(width.between(0, math.inf, inclusive="left"))
+        if row_widths and "chainage_m" in bundle.band_points_df:
+            row_df = pd.DataFrame(row_widths)
+            row_df["Desired LA"] = row_df.bfill(axis="columns").iloc[:, 0]
+            chainage = pd.to_numeric(bundle.band_points_df["chainage_m"], errors="coerce")
+            chainage = chainage.where(chainage.between(-math.inf, math.inf, inclusive="neither"))
+            row_df.insert(0, "Chainage", chainage)
+            row_df = row_df.dropna(subset=["Chainage", "Desired LA"]).sort_values("Chainage", kind="stable")
+            max_row_chainage = row_df["Chainage"].abs().max()
+            corridor_span = max(
+                bundle.project_meta.end_chainage_m - bundle.project_meta.start_chainage_m,
+                chainage.max() - chainage.min(),
+            )
+            if 0 < max_row_chainage < 500 and corridor_span > 2000:
+                # ROW worksheets can use kilometres while the plotted profile uses metres.
+                row_df["Chainage"] *= 1000.0
+            row_df = row_df.drop_duplicates("Chainage")
             if not row_df.empty:
                 row_csv = staging_dir / "db_row_schedule.csv"
                 row_df.to_csv(row_csv, index=False)

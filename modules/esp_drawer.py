@@ -4988,6 +4988,7 @@ class ESPDrawer:
         py: float,
         heading: float,
         span_length_m: float = 10.0,
+        color: Optional[int] = None,
     ) -> None:
         """Draw standard Indian Railways Bridge Abutment & Wingwall symbol across track at (px, py)."""
         cos_h, sin_h = math.cos(heading), math.sin(heading)
@@ -5006,23 +5007,26 @@ class ESPDrawer:
         a1_x, a1_y = px - half_span * cos_h, py - half_span * sin_h
         a2_x, a2_y = px + half_span * cos_h, py + half_span * sin_h
 
+        sym_color = color if color is not None else self.COL_RED
+        sym_attrs = {"layer": "BRIDGE_ANNOTATION", "color": sym_color, "lineweight": 25}
+
         # Abutment 1 Perpendicular Line
         a1_p1 = (a1_x - w_half * cos_p, a1_y - w_half * sin_p)
         a1_p2 = (a1_x + w_half * cos_p, a1_y + w_half * sin_p)
-        msp.add_line(a1_p1, a1_p2, dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25})
+        msp.add_line(a1_p1, a1_p2, dxfattribs=sym_attrs)
 
         # Abutment 1 L-shaped Wingwalls (turning outward away from bridge center)
-        msp.add_line(a1_p1, (a1_p1[0] - hook_len * cos_h, a1_p1[1] - hook_len * sin_h), dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25})
-        msp.add_line(a1_p2, (a1_p2[0] - hook_len * cos_h, a1_p2[1] - hook_len * sin_h), dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25})
+        msp.add_line(a1_p1, (a1_p1[0] - hook_len * cos_h, a1_p1[1] - hook_len * sin_h), dxfattribs=sym_attrs)
+        msp.add_line(a1_p2, (a1_p2[0] - hook_len * cos_h, a1_p2[1] - hook_len * sin_h), dxfattribs=sym_attrs)
 
         # Abutment 2 Perpendicular Line
         a2_p1 = (a2_x - w_half * cos_p, a2_y - w_half * sin_p)
         a2_p2 = (a2_x + w_half * cos_p, a2_y + w_half * sin_p)
-        msp.add_line(a2_p1, a2_p2, dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25})
+        msp.add_line(a2_p1, a2_p2, dxfattribs=sym_attrs)
 
         # Abutment 2 L-shaped Wingwalls (turning outward away from bridge center)
-        msp.add_line(a2_p1, (a2_p1[0] + hook_len * cos_h, a2_p1[1] + hook_len * sin_h), dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25})
-        msp.add_line(a2_p2, (a2_p2[0] + hook_len * cos_h, a2_p2[1] + hook_len * sin_h), dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25})
+        msp.add_line(a2_p1, (a2_p1[0] + hook_len * cos_h, a2_p1[1] + hook_len * sin_h), dxfattribs=sym_attrs)
+        msp.add_line(a2_p2, (a2_p2[0] + hook_len * cos_h, a2_p2[1] + hook_len * sin_h), dxfattribs=sym_attrs)
 
     def _draw_plan_bridge_callouts(
         self,
@@ -5042,11 +5046,8 @@ class ESPDrawer:
         if get_paper_pos is None:
             return
 
-        # Check if line is Existing Rail / Formation line
-        is_existing = self.config.get("drawing", {}).get("is_existing_line", False)
-        if is_existing:
-            self.logger.info("Existing formation line active — Skipping bridge rendering in Plan View per engineering directive.")
-            return
+        # Existing formation lines render bridges in black (ACI 7); proposed in red (ACI 1)
+        is_existing = bool(self.config.get("drawing", {}).get("is_existing_line", False))
 
         end_ch = start_ch + total_length_m
 
@@ -5081,11 +5082,11 @@ class ESPDrawer:
             x_shifts.append(+float(step_i) * shift_x_step_mm)
 
         for idx, row in bridge_df.iterrows():
-            # Skip only if explicitly marked as existing formation line
             ex_flag = row.get("is_existing", row.get("is_existing_line", row.get("existing_formation", False)))
-            if pd.notna(ex_flag) and str(ex_flag).strip().lower() in ["true", "1", "yes"]:
-                self.logger.info("Bridge @ row %d is on existing formation line/level — Skipping in Plan View.", idx)
-                continue
+            row_is_existing = is_existing or (
+                pd.notna(ex_flag) and str(ex_flag).strip().lower() in ["true", "1", "yes"]
+            )
+            bridge_color = self.COL_BLACK if row_is_existing else self.COL_RED
 
             row_dict = {str(k).strip().lower(): v for k, v in row.items() if pd.notna(v)}
 
@@ -5282,20 +5283,20 @@ class ESPDrawer:
             # 1. RDSO Bridge Abutments & Wingwalls Symbol at (px, py) (only for Bridges/Culverts, not for LC)
             is_lc_entry = b_no.upper().startswith("LC") or "LC" in config_class.upper() or "LEVEL CROSSING" in config_class.upper()
             if not is_lc_entry:
-                self._draw_rdso_bridge_symbol(msp, px, py, heading)
+                self._draw_rdso_bridge_symbol(msp, px, py, heading, color=bridge_color)
 
             # 2. Stem: perpendicular from track to knee point
             msp.add_line(
                 (px, py),
                 (chosen_knee_x, chosen_knee_y),
-                dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25}
+                dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": bridge_color, "lineweight": 25}
             )
 
             # 3. Shelf: parallel/slanted to track from knee point
             msp.add_line(
                 (chosen_knee_x, chosen_knee_y),
                 (chosen_end_x, chosen_end_y),
-                dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": self.COL_RED, "lineweight": 25}
+                dxfattribs={"layer": "BRIDGE_ANNOTATION", "color": bridge_color, "lineweight": 25}
             )
 
             # 4. Text above shelf, rotated parallel to track
@@ -5305,7 +5306,7 @@ class ESPDrawer:
                     "height": 3.0,
                     "layer": "BRIDGE_ANNOTATION",
                     "style": "ESP_STYLE",
-                    "color": self.COL_RED,
+                    "color": bridge_color,
                     "rotation": chosen_rot,
                 }
             )

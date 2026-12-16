@@ -499,6 +499,17 @@ class CompositeDrawer:
             brownfield = self.config.get("project", {}).get("mode") == "brownfield"
             existing_tracks = getattr(brownfield_tracks, "existing_tracks", ())
             existing_row_line = existing_tracks[0].alignment.alignment_line if existing_tracks else None
+            existing_track_lines = [
+                t.alignment.alignment_line
+                for t in existing_tracks
+                if getattr(getattr(t, "alignment", None), "alignment_line", None) is not None
+            ]
+            proposed_tracks = getattr(brownfield_tracks, "proposed_tracks", ())
+            proposed_track_lines = [
+                t.alignment.alignment_line
+                for t in proposed_tracks
+                if getattr(getattr(t, "alignment", None), "alignment_line", None) is not None
+            ]
 
             def _render_composite_chunk(start_ch: float, end_ch: float, sheet_index: int, total_sheets: int, dxf_sheet_path: Path) -> dict[str, Any]:
                 mask = (profile_df["chainage_m"] >= start_ch - 0.01) & (profile_df["chainage_m"] <= end_ch + 0.01)
@@ -732,6 +743,8 @@ class CompositeDrawer:
                     align_res=align_res,
                     align_start_ch=base_start_ch,
                     existing_row_line=existing_row_line,
+                    existing_track_lines=existing_track_lines,
+                    proposed_track_lines=proposed_track_lines,
                 )
 
                 # ── 2b. Render Brownfield Multi-Track Plan & Profile Overlays ──

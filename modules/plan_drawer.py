@@ -2895,6 +2895,8 @@ class PlanDrawer:
         align_res: Optional[Any] = None,
         align_start_ch: Optional[float] = None,
         existing_row_line: Optional[LineString] = None,
+        existing_track_lines: Optional[list[LineString]] = None,
+        proposed_track_lines: Optional[list[LineString]] = None,
     ) -> Optional[Any]:
         """Render the 2D Plan View (track centerline, 100m ticks, curve callouts, table, north arrow, topo layer)
         onto the top section of a shared composite DXF sheet.
@@ -3291,6 +3293,50 @@ class PlanDrawer:
 
         # Draw Bridge Callouts (rendered only when bridge_df schedule is provided)
         if bridge_df is not None and not bridge_df.empty:
+            exg_lines_for_bridges: list[LineString] = [
+                ln for ln in (existing_track_lines or []) if ln is not None and not ln.is_empty
+            ]
+            if not exg_lines_for_bridges and existing_row_line is not None and not existing_row_line.is_empty:
+                exg_lines_for_bridges.append(existing_row_line)
+            if not exg_lines_for_bridges and topo_feats:
+                for feat in topo_feats:
+                    if getattr(feat, "feature_type", None) == "existing_track" and isinstance(getattr(feat, "geometry", None), LineString):
+                        exg_lines_for_bridges.append(feat.geometry)
+            prop_lines_for_bridges: list[LineString] = [
+                ln for ln in (proposed_track_lines or []) if ln is not None and not ln.is_empty
+            ] or [reconstructed_line]
+
+            def _get_bridge_track_offsets(
+                ch_m: float, px_p: float, py_p: float, heading_rad: float
+            ) -> tuple[list[float], list[float]]:
+                if not exg_lines_for_bridges:
+                    return [], [0.0]
+                s_val = min(line_len_m, max(0.0, float(ch_m) - align_start_ch))
+                pt_utm = reconstructed_line.interpolate(s_val)
+                perp_a = heading_rad + (math.pi / 2.0)
+                c_p, s_p = math.cos(perp_a), math.sin(perp_a)
+
+                exg_offs: list[float] = []
+                for ex_ln in exg_lines_for_bridges:
+                    try:
+                        if float(ex_ln.distance(pt_utm)) <= 100.0:
+                            ex_pt = ex_ln.interpolate(ex_ln.project(pt_utm))
+                            ex_px, ex_py = transform_comp(ex_pt.x, ex_pt.y)
+                            exg_offs.append((ex_px - px_p) * c_p + (ex_py - py_p) * s_p)
+                    except Exception:
+                        continue
+
+                prop_offs: list[float] = []
+                for pr_ln in prop_lines_for_bridges:
+                    try:
+                        if float(pr_ln.distance(pt_utm)) <= 100.0:
+                            pr_pt = pr_ln.interpolate(pr_ln.project(pt_utm))
+                            pr_px, pr_py = transform_comp(pr_pt.x, pr_pt.y)
+                            prop_offs.append((pr_px - px_p) * c_p + (pr_py - py_p) * s_p)
+                    except Exception:
+                        continue
+                return exg_offs, (prop_offs or [0.0])
+
             self._draw_bridge_callouts(
                 msp=msp,
                 bridge_df=bridge_df,
@@ -3301,6 +3347,7 @@ class PlanDrawer:
                 collision_mgr=collision_mgr,
                 valign_res=valign_res,
                 bridge_band_y=bridge_band_y,
+                get_track_offsets=_get_bridge_track_offsets if exg_lines_for_bridges else None,
             )
 
         # Draw Gradient Callouts
@@ -4658,14 +4705,15 @@ class PlanDrawer:
         heading: float,
         anno_scale: float = 1.0,
         span_length_m: float = 10.0,
+        color: Optional[int] = None,
+        existing_perp_offsets_mm: Optional[list[float]] = None,
+        proposed_perp_offsets_mm: Optional[list[float]] = None,
     ) -> tuple[tuple[float, float], tuple[float, float]]:
         """Draw standard Indian Railways Bridge Abutments & Flared Wingwalls symbol across track at (px, py).
 
-        Renders:
-          1. Upstream Abutment with 35° flared wing walls pointing backward away from bridge.
-          2. Downstream Abutment with 35° flared wing walls pointing forward away from bridge.
-          3. Total distance between the two bridge abutment lines is fixed to 10.0m.
-          4. Returns (p_top_stem, p_bot_stem) connection points for callout leader stem.
+        When ``existing_perp_offsets_mm`` is provided, renders a unified split-color bridge across
+        both existing and proposed tracks: existing-track abutments & wingwalls in black (ACI 7)
+        and proposed-track extension abutments & outer wingwalls in red (ACI 1).
         """
         cos_h, sin_h = math.cos(heading), math.sin(heading)
         perp_angle = heading + math.pi / 2.0
@@ -4679,62 +4727,96 @@ class PlanDrawer:
 
         # Total distance between bridge abutments in ground metres = 10.0m
         total_dist_ground_m = float(span_length_m) if span_length_m else 10.0
-        total_dist_paper_mm = total_dist_ground_m / scale_factor  # 10.0m / 5.0 = 2.0mm paper (scales to 10.0m in CAD)
+        total_dist_paper_mm = total_dist_ground_m / scale_factor
 
         w_half = max(4.0, (self.formation_width_m / 2.0) + 0.5) * anno_scale
-        half_span = (total_dist_paper_mm / 2.0) * anno_scale  # 1.0mm paper -> 5.0m half-span (10m total)
+        half_span = (total_dist_paper_mm / 2.0) * anno_scale
         wing_len = max(2.5, w_half * 0.5) * anno_scale
 
         splay_rad = math.radians(35.0)
         cos_sp, sin_sp = math.cos(splay_rad), math.sin(splay_rad)
 
-        # Abutment 1 (Entry / Upstream) along track
+        # Abutment 1 (Entry / Upstream) & Abutment 2 (Exit / Downstream) center positions along track
         a1_x = px - half_span * cos_h
         a1_y = py - half_span * sin_h
-        a1_p1 = (a1_x - w_half * cos_p, a1_y - w_half * sin_p)  # Bottom
-        a1_p2 = (a1_x + w_half * cos_p, a1_y + w_half * sin_p)  # Top
-
-        # Wingwall 1 Left (flaring backward & outward bottom)
-        w1_p1 = (
-            a1_p1[0] - wing_len * (cos_sp * cos_h + sin_sp * cos_p),
-            a1_p1[1] - wing_len * (cos_sp * sin_h + sin_sp * sin_p),
-        )
-        # Wingwall 1 Right (flaring backward & outward top)
-        w1_p2 = (
-            a1_p2[0] - wing_len * (cos_sp * cos_h - sin_sp * cos_p),
-            a1_p2[1] - wing_len * (cos_sp * sin_h - sin_sp * sin_p),
-        )
-
-        # Abutment 2 (Exit / Downstream) along track
         a2_x = px + half_span * cos_h
         a2_y = py + half_span * sin_h
-        a2_p1 = (a2_x - w_half * cos_p, a2_y - w_half * sin_p)  # Bottom
-        a2_p2 = (a2_x + w_half * cos_p, a2_y + w_half * sin_p)  # Top
 
-        # Wingwall 2 Left (flaring forward & outward bottom)
-        w2_p1 = (
-            a2_p1[0] + wing_len * (cos_sp * cos_h - sin_sp * cos_p),
-            a2_p1[1] + wing_len * (cos_sp * sin_h - sin_sp * sin_p),
-        )
-        # Wingwall 2 Right (flaring forward & outward top)
-        w2_p2 = (
-            a2_p2[0] + wing_len * (cos_sp * cos_h + sin_sp * cos_p),
-            a2_p2[1] + wing_len * (cos_sp * sin_h + sin_sp * sin_p),
-        )
+        def _draw_wingwalls(
+            pt1: tuple[float, float],
+            pt2: tuple[float, float],
+            outward_sign: float,
+            length_mm: float,
+            attrs: dict[str, Any],
+        ) -> None:
+            w1 = (
+                pt1[0] + length_mm * (-cos_sp * cos_h + outward_sign * sin_sp * cos_p),
+                pt1[1] + length_mm * (-cos_sp * sin_h + outward_sign * sin_sp * sin_p),
+            )
+            w2 = (
+                pt2[0] + length_mm * (cos_sp * cos_h + outward_sign * sin_sp * cos_p),
+                pt2[1] + length_mm * (cos_sp * sin_h + outward_sign * sin_sp * sin_p),
+            )
+            msp.add_line(pt1, w1, dxfattribs=attrs)
+            msp.add_line(pt2, w2, dxfattribs=attrs)
 
-        dxf_attrs = {"layer": "STRUCTURES_PLAN", "color": self.COL_RED, "lineweight": 25}
+        def _abut_pts(perp_off: float) -> tuple[tuple[float, float], tuple[float, float]]:
+            return (
+                (a1_x + perp_off * cos_p, a1_y + perp_off * sin_p),
+                (a2_x + perp_off * cos_p, a2_y + perp_off * sin_p),
+            )
 
-        # Abutment 1 + Wingwalls
+        if existing_perp_offsets_mm:
+            d_exg = list(existing_perp_offsets_mm)
+            d_prop = list(proposed_perp_offsets_mm or [0.0])
+            exg_on_pos = (sum(d_exg) / len(d_exg)) >= (sum(d_prop) / len(d_prop))
+
+            if exg_on_pos:
+                d_split = (min(d_exg) + max(d_prop)) / 2.0
+                d_exg_outer = max(d_exg) + w_half
+                d_prop_outer = min(d_prop) - w_half
+                exg_out_sign = 1.0
+                prop_out_sign = -1.0
+                d_top, d_bot = d_exg_outer, d_prop_outer
+            else:
+                d_split = (max(d_exg) + min(d_prop)) / 2.0
+                d_exg_outer = min(d_exg) - w_half
+                d_prop_outer = max(d_prop) + w_half
+                exg_out_sign = -1.0
+                prop_out_sign = 1.0
+                d_top, d_bot = d_prop_outer, d_exg_outer
+
+            exg_attrs = {"layer": "STRUCTURES_PLAN", "color": self.COL_BLACK, "lineweight": 25}
+            prop_attrs = {"layer": "STRUCTURES_PLAN", "color": self.COL_RED, "lineweight": 25}
+
+            ex_s1, ex_s2 = _abut_pts(d_split)
+            ex_o1, ex_o2 = _abut_pts(d_exg_outer)
+            msp.add_line(ex_s1, ex_o1, dxfattribs=exg_attrs)
+            msp.add_line(ex_s2, ex_o2, dxfattribs=exg_attrs)
+            _draw_wingwalls(ex_o1, ex_o2, exg_out_sign, wing_len, exg_attrs)
+            _draw_wingwalls(ex_s1, ex_s2, -exg_out_sign, wing_len * 0.55, exg_attrs)
+
+            pr_o1, pr_o2 = _abut_pts(d_prop_outer)
+            msp.add_line(ex_s1, pr_o1, dxfattribs=prop_attrs)
+            msp.add_line(ex_s2, pr_o2, dxfattribs=prop_attrs)
+            _draw_wingwalls(pr_o1, pr_o2, prop_out_sign, wing_len, prop_attrs)
+
+            p_top_stem = (px + d_top * cos_p, py + d_top * sin_p)
+            p_bot_stem = (px + d_bot * cos_p, py + d_bot * sin_p)
+            return p_top_stem, p_bot_stem
+
+        dxf_attrs = {
+            "layer": "STRUCTURES_PLAN",
+            "color": color if color is not None else self.COL_RED,
+            "lineweight": 25,
+        }
+        a1_p1, a2_p1 = _abut_pts(-w_half)
+        a1_p2, a2_p2 = _abut_pts(+w_half)
         msp.add_line(a1_p1, a1_p2, dxfattribs=dxf_attrs)
-        msp.add_line(a1_p1, w1_p1, dxfattribs=dxf_attrs)
-        msp.add_line(a1_p2, w1_p2, dxfattribs=dxf_attrs)
-
-        # Abutment 2 + Wingwalls
         msp.add_line(a2_p1, a2_p2, dxfattribs=dxf_attrs)
-        msp.add_line(a2_p1, w2_p1, dxfattribs=dxf_attrs)
-        msp.add_line(a2_p2, w2_p2, dxfattribs=dxf_attrs)
+        _draw_wingwalls(a1_p1, a2_p1, -1.0, wing_len, dxf_attrs)
+        _draw_wingwalls(a1_p2, a2_p2, +1.0, wing_len, dxf_attrs)
 
-        # Top and bottom center connection points
         p_top_stem = (px + w_half * cos_p, py + w_half * sin_p)
         p_bot_stem = (px - w_half * cos_p, py - w_half * sin_p)
         return p_top_stem, p_bot_stem
@@ -5413,6 +5495,7 @@ class PlanDrawer:
         collision_mgr: Optional[PlanTextCollisionManager] = None,
         valign_res: Optional[Any] = None,
         bridge_band_y: Optional[float] = None,
+        get_track_offsets: Optional[Any] = None,
     ) -> None:
         """Render standard Indian Railways bridge and culvert structure callouts at 60° angle in Plan View."""
         if bridge_df is None or not hasattr(bridge_df, "empty") or bridge_df.empty:
@@ -5476,6 +5559,11 @@ class PlanDrawer:
 
             # 1. Draw RDSO Bridge Abutments and Flared Wingwalls Sign on alignment line (only for Bridges/Culverts, not for LC)
             if not is_lc:
+                exg_offs, prop_offs = (
+                    get_track_offsets(ch, px, py, heading)
+                    if get_track_offsets is not None
+                    else (None, None)
+                )
                 self._draw_rdso_bridge_symbol(
                     msp=msp,
                     px=px,
@@ -5483,6 +5571,8 @@ class PlanDrawer:
                     heading=heading,
                     anno_scale=anno_scale,
                     span_length_m=10.0,
+                    existing_perp_offsets_mm=exg_offs,
+                    proposed_perp_offsets_mm=prop_offs,
                 )
 
             if is_brownfield:

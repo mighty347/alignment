@@ -528,6 +528,14 @@ class CompositeDrawer:
                 ip_c = pd.DataFrame()
                 if hgeom_res is not None and hasattr(hgeom_res, "ip_dataframe") and hgeom_res.ip_dataframe is not None:
                     ip_c = hgeom_res.ip_dataframe.copy()
+                if ip_c.empty and self.config.get("curve_band_segments"):
+                    db_hgeom = self._hgeom_from_curve_band_segments(
+                        self.config["curve_band_segments"],
+                        align_res,
+                        config=self.config,
+                    )
+                    if db_hgeom is not None and db_hgeom.ip_dataframe is not None:
+                        ip_c = db_hgeom.ip_dataframe.copy()
 
                 # Setup combined DXF document
                 doc, msp = self._setup_composite_document()
@@ -1428,7 +1436,7 @@ class CompositeDrawer:
         db_curves = self.config.get("curve_band_segments")
         if db_curves is not None:
             self.logger.info("Step 4: Using %d Backend DB curve records (skipping KML re-detection)...", len(db_curves))
-            hgeom_result = self._hgeom_from_curve_band_segments(db_curves, kml_result)
+            hgeom_result = self._hgeom_from_curve_band_segments(db_curves, kml_result, config=self.config)
         elif curve_excel_p and curve_excel_p.exists():
             self.logger.info("Step 4: Loading horizontal curve geometry from Excel schedule %s...", curve_excel_p.name)
             from modules.curve_excel_reader import CurveExcelReader
@@ -1663,15 +1671,34 @@ class CompositeDrawer:
                     label_placed = True
 
     @staticmethod
-    def _hgeom_from_curve_band_segments(segments: list[dict[str, Any]], kml_result: Any) -> Any:
+    def _hgeom_from_curve_band_segments(
+        segments: list[dict[str, Any]],
+        kml_result: Any,
+        config: Optional[dict[str, Any]] = None,
+    ) -> Any:
         """Build HGeomResult directly from Backend DB curve_band_segments without KML re-detection."""
         from modules.horizontal_geometry import HGeomResult
 
         align_line = getattr(kml_result, "alignment_line", None) if kml_result is not None else None
+        railway_cfg = (config or {}).get("railway", {})
+        design_speed = float(railway_cfg.get("design_speed", 100.0))
+        max_cd_mm = float(railway_cfg.get("max_cant_deficiency_mm", 75.0))
+        vmax_coeff = float(railway_cfg.get("vmax_speed_coeff", 0.27))
+        vmax_step = float(railway_cfg.get("vmax_round_step_kmh", 5.0))
+
+        has_proposed = any(
+            "EX" not in str(r.get("track_type", "") or "").strip().upper()
+            for r in segments
+            if float(r.get("radius_m", 0.0) or 0.0) > 0.0
+        )
+
         records: list[dict[str, Any]] = []
         for idx, row in enumerate(segments):
             radius = float(row.get("radius_m", 0.0) or 0.0)
             if radius <= 0.0:
+                continue
+            track_type_u = str(row.get("track_type", "") or "").strip().upper()
+            if has_proposed and "EX" in track_type_u:
                 continue
             ls_val = max(0.0, float(row.get("transition_length_m", 0.0) or 0.0))
             lc_val = max(0.0, float(row.get("circular_length_m", row.get("circular_curve_length_m", 0.0)) or 0.0))
@@ -1680,10 +1707,14 @@ class CompositeDrawer:
             ctpt = float(row.get("st_chainage_m", row.get("ctpt_chainage_m", tptc + total_len)) or 0.0)
             if total_len <= 0.0 and ctpt > tptc:
                 total_len = ctpt - tptc
+            if lc_val <= 0.0 and total_len > 2.0 * ls_val:
+                lc_val = total_len - 2.0 * ls_val
             tpcc = float(row.get("sc_chainage_m", row.get("tpcc_chainage_m", tptc + ls_val)) or 0.0)
             ctpc = float(row.get("cs_chainage_m", row.get("ctpc_chainage_m", ctpt - ls_val)) or 0.0)
             center_ch = float(row.get("chainage_m", (tptc + ctpt) / 2.0 if ctpt > tptc else tptc) or 0.0)
             delta = float(row.get("deflection_deg", row.get("deflection_angle_deg", 0.0)) or 0.0)
+            if abs(delta) <= 1e-9 and (lc_val + ls_val) > 0.0:
+                delta = math.degrees((lc_val + ls_val) / radius)
             degree = float(row.get("degree", row.get("degree_of_curve", 1750.0 / radius)) or (1750.0 / radius))
             cant_mm = float(row.get("cant_mm", 0.0) or 0.0)
             direction = str(row.get("direction", "RHS") or "RHS").strip().upper()
@@ -1695,13 +1726,30 @@ class CompositeDrawer:
             if tl_val <= 0.0 and abs(delta) > 0.0:
                 tl_val = (ls_val / 2.0) + (radius + shift_val) * math.tan(math.radians(abs(delta)) / 2.0)
 
+            raw_vmax = row.get("permissible_speed_kmph", row.get("speed_potential", row.get("vmax")))
+            if raw_vmax is not None and float(raw_vmax) > 0.0:
+                vmax_kmph = float(raw_vmax)
+            elif cant_mm > 0.0:
+                raw_v = vmax_coeff * math.sqrt(radius * (cant_mm + max_cd_mm))
+                vmax_kmph = min(design_speed, math.floor(raw_v / vmax_step) * vmax_step if vmax_step > 0 else raw_v)
+            else:
+                try:
+                    from horizontal.curve_solver import solve_cant_and_permissible_speed
+                    _, _, _, vmax_kmph, _ = solve_cant_and_permissible_speed(
+                        radius_m=radius,
+                        design_speed_kmh=design_speed,
+                        equil_speed_kmh=float(railway_cfg.get("equilibrium_speed_kmh", 75.0)),
+                    )
+                except Exception:
+                    vmax_kmph = design_speed
+
             easting, northing = 0.0, 0.0
             if align_line is not None and not align_line.is_empty and align_line.length > 0:
                 pt = align_line.interpolate(max(0.0, min(float(align_line.length), center_ch)))
                 easting, northing = float(pt.x), float(pt.y)
 
             records.append({
-                "ip_index": idx + 1,
+                "ip_index": len(records) + 1,
                 "curve_no": curve_no,
                 "easting": easting,
                 "northing": northing,
@@ -1721,6 +1769,7 @@ class CompositeDrawer:
                 "ctpc_chainage_m": round(ctpc, 3),
                 "ctpt_chainage_m": round(ctpt, 3),
                 "cant_mm": cant_mm,
+                "permissible_speed_kmph": vmax_kmph,
                 "track_type": row.get("track_type", "PROPOSED"),
                 "line_label": row.get("line_label", ""),
             })

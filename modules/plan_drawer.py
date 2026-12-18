@@ -4368,6 +4368,14 @@ class PlanDrawer:
             align=TextEntityAlignment.MIDDLE_CENTER,
         )
 
+    def _curve_display_speed(self, row: Any) -> float:
+        """Use the saved curve speed when present, including on mixed saved/legacy sheets."""
+        for key in ("permissible_speed_kmph", "speed_kmph"):
+            speed = pd.to_numeric(row.get(key), errors="coerce")
+            if math.isfinite(speed) and speed > 0:
+                return float(speed)
+        return float(self.config.get("railway", {}).get("design_speed", 100.0))
+
     def _draw_curve_callouts(
         self,
         msp: Any,
@@ -4402,7 +4410,7 @@ class PlanDrawer:
             ctpt = float(r.get("ctpt_chainage_m", ip_ch + t_len))
             shift_m = float(r.get("shift_m", (ls**2) / (24.0 * rad) if rad > 0 else 0.0))
             cant_mm = float(r.get("cant_mm", r.get("cant", 0.0)))
-            v_max = int(round(float(r.get("permissible_speed_kmph", self.config.get("railway", {}).get("design_speed", 100.0)))))
+            v_max = self._curve_display_speed(r)
 
             # Format deflection angle into Degrees, Minutes, Seconds
             abs_delta = abs(delta)
@@ -4434,7 +4442,7 @@ class PlanDrawer:
                 f"D = {deg_c:.2f}\u00b0 R = {rad_str} m.",
                 f"CL = {cl:.3f} m. TL = {t_len:.3f} m.",
                 f"LTC = {ls_str} m. S = {shift_m:.3f} m.",
-                f"Ca = {cant_mm:.2f} mm Vmax = {v_max} kmph",
+                f"Ca = {cant_mm:.2f} mm Vmax = {v_max:g} kmph",
             ]
 
             px, py, heading = get_paper_pos(ip_ch)
@@ -6720,12 +6728,12 @@ class PlanDrawer:
             dir_str = str(r.get("direction", "LHS" if delta > 0 else "RHS")).upper()
             ca = float(r.get("cant_mm", 0.0))
             cd = float(r.get("actual_cd_mm", r.get("cd_mm", 0.0)))
-            v_max = float(r.get("permissible_speed_kmph", r.get("speed_kmph", self.config.get("railway", {}).get("design_speed", 100.0))))
+            v_max = self._curve_display_speed(r)
 
             rad_str = f"{int(round(rad))}" if abs(rad - round(rad)) < 0.01 else f"{rad:.2f}"
             ls_str = f"{int(round(ls))}" if abs(ls - round(ls)) < 0.01 else f"{ls:.2f}"
             ca_str = f"{int(round(ca))}" if abs(ca - round(ca)) < 0.01 else f"{ca:.2f}"
-            speed_str = f"{int(round(v_max))}"
+            speed_str = f"{v_max:g}"
 
             vals = [
                 c_no,

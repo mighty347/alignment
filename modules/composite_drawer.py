@@ -1678,9 +1678,10 @@ class CompositeDrawer:
             shift_val = float(row.get("shift_m", 0.0) or 0.0)
             if shift_val <= 0.0 and ls_val > 0.0:
                 shift_val = (ls_val ** 2) / (24.0 * radius)
-            tl_val = float(row.get("tangent_length_m", 0.0) or 0.0)
-            if tl_val <= 0.0 and abs(delta) > 0.0:
-                tl_val = (ls_val / 2.0) + (radius + shift_val) * math.tan(math.radians(abs(delta)) / 2.0)
+            tl_val = pd.to_numeric(row.get("tangent_length_m"), errors="coerce")
+            if not math.isfinite(tl_val) or tl_val <= 0.0:
+                tl_val = (ls_val / 2.0) + (radius + shift_val) * math.tan(math.radians(abs(delta)) / 2.0) if delta else 0.0
+            speed = pd.to_numeric(row.get("speed_kmph"), errors="coerce")
 
             easting, northing = 0.0, 0.0
             if align_line is not None and not align_line.is_empty and align_line.length > 0:
@@ -1701,6 +1702,7 @@ class CompositeDrawer:
                 "transition_length_m": ls_val,
                 "shift_m": round(shift_val, 4),
                 "tangent_length_m": round(tl_val, 3),
+                **({"permissible_speed_kmph": float(speed)} if math.isfinite(speed) and speed > 0.0 else {}),
                 "circular_curve_length_m": lc_val,
                 "curve_length_m": total_len,
                 "tptc_chainage_m": round(tptc, 3),

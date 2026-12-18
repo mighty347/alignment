@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 from types import SimpleNamespace
 
 import ezdxf
@@ -9,6 +10,8 @@ import pytest
 from brownfield.brownfield_router import BASE_CONFIG
 from modules.composite_drawer import CompositeDrawer
 from modules.esp_drawer import ESPDrawer
+from modules.greenfield_db_repository import _build_curves_dataframe
+from modules.plan_drawer import PlanDrawer
 from modules.read_kml import KMLReader
 from template_models import LSectionSheetTemplate
 
@@ -132,6 +135,31 @@ def test_track_centre_labels_follow_the_same_stations_as_proposed_rail():
         entity.dxf.align_point.x for entity in proposed_rail
     ]
     assert [entity.dxf.text for entity in custom_texts if entity.dxf.text.startswith("NOTE")] == ["NOTE 0", "NOTE 5"]
+
+
+def test_curve_callouts_use_imported_tangent_and_speed_when_available():
+    curve = {
+        "curveNo": "Curve #3", "trackType": "THIRD", "startChainage": "4318.560", "endChainage": "4476.310",
+        "radiusM": 7500, "degree": 0.23, "deflectionDeg": 0.98, "lengthM": 157.75,
+        "transitionLengthM": 30, "cantMm": 30, "speedKmph": "110.00",
+    }
+    notes = json.dumps({"excelCurveTangents": [{**curve, "tangentLengthM": 63.87654440627847}]})
+    legacy = {**curve, "curveNo": "Curve #4", "startChainage": 4500, "endChainage": 4657.75, "speedKmph": None}
+    curves = _build_curves_dataframe([curve, legacy], g_value_m=1750, version_notes=notes)
+    ips = CompositeDrawer._hgeom_from_curve_band_segments(curves.to_dict("records"), None).ip_dataframe
+    assert ips["tangent_length_m"].tolist() == [63.877, 79.142]
+
+    reused_number = {**curve, "radiusM": 7600}
+    assert pd.isna(_build_curves_dataframe([reused_number], 1750, notes).iloc[0]["tangent_length_m"])
+
+    drawing = ezdxf.new().modelspace()
+    drawer = PlanDrawer(BASE_CONFIG)
+    drawer._draw_curve_callouts(drawing, ips, lambda ch: (ch, 0.0, 0.0), 4200, 4800, 1.0)
+    labels = [entity.plain_text() for entity in drawing.query('MTEXT[layer=="CURVE_CALLOUT"]')]
+    assert "CL = 157.750 m. TL = 63.877 m." in labels
+    assert "Ca = 30.00 mm Vmax = 110 kmph" in labels
+    assert "CL = 157.750 m. TL = 79.142 m." in labels
+    assert "Ca = 30.00 mm Vmax = 130 kmph" in labels
 
 
 @pytest.mark.parametrize(

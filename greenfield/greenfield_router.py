@@ -277,10 +277,10 @@ def _stage_bundle_dataframes(
                 "Transition Length": float(row["transition_length_m"]),
                 "Circular Curve length": float(row["circular_length_m"]),
                 "Total Circular length": float(row["total_length_m"]),
-                "Tangent Length": 0.0,
+                "Tangent Length": row.get("tangent_length_m"),
                 "Cant": float(row["cant_mm"]),
                 "Direction": str(row.get("direction", "RHS") or "RHS").strip().upper(),
-                "Speed Potential": None,
+                "Speed Potential": row.get("speed_kmph"),
             })
         curve_xlsx = staging_dir / "db_curves.xlsx"
         with pd.ExcelWriter(curve_xlsx, engine="openpyxl") as writer:

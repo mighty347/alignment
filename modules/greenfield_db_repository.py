@@ -236,7 +236,23 @@ def _build_band_points_dataframe(
     return df
 
 
-def _build_curves_dataframe(rows: list[dict[str, Any]], g_value_m: float) -> pd.DataFrame:
+def _curve_excel_key(row: dict[str, Any]) -> Optional[tuple[str, str, float, float, float]]:
+    """Identify imported curve data by track, curve number and saved geometry."""
+    start = _safe_float(row.get("startChainage"))
+    end = _safe_float(row.get("endChainage"))
+    radius = _safe_float(row.get("radiusM"))
+    if start is None or end is None or radius is None:
+        return None
+    return (
+        str(row.get("trackType") or "").strip().upper(),
+        str(row.get("curveNo") or "").strip().lower(),
+        round(start, 3), round(end, 3), round(radius, 2),
+    )
+
+
+def _build_curves_dataframe(
+    rows: list[dict[str, Any]], g_value_m: float, version_notes: Optional[str] = None,
+) -> pd.DataFrame:
     """Convert lsection_curves SQL rows into IRPWM/RDSO curve DataFrame."""
     columns = [
         "curve_no",
@@ -249,6 +265,8 @@ def _build_curves_dataframe(rows: list[dict[str, Any]], g_value_m: float) -> pd.
         "total_length_m",
         "circular_length_m",
         "transition_length_m",
+        "tangent_length_m",
+        "speed_kmph",
         "radius_m",
         "degree",
         "deflection_deg",
@@ -257,6 +275,16 @@ def _build_curves_dataframe(rows: list[dict[str, Any]], g_value_m: float) -> pd.
     ]
     if not rows:
         return pd.DataFrame(columns=columns)
+
+    excel_tangents = {}
+    imported = _parse_json_dict(version_notes).get("excelCurveTangents")
+    if isinstance(imported, list):
+        for curve in imported:
+            if isinstance(curve, dict):
+                key = _curve_excel_key(curve)
+                tangent = _safe_float(curve.get("tangentLengthM"))
+                if key is not None and tangent is not None and tangent > 0.0:
+                    excel_tangents[key] = tangent
 
     records: list[dict[str, Any]] = []
     for item in rows:
@@ -274,6 +302,10 @@ def _build_curves_dataframe(rows: list[dict[str, Any]], g_value_m: float) -> pd.
         sc_m = ts_m + ls_m
         cs_m = st_m - ls_m
         circular_len = total_len - (2.0 * ls_m)
+        tangent = _safe_float(item.get("tangentLengthM"))
+        if tangent is None or tangent <= 0.0:
+            tangent = excel_tangents.get(_curve_excel_key(item))
+        speed = _safe_float(item.get("speedKmph"))
 
         records.append({
             "curve_no": str(item.get("curveNo", "")).strip(),
@@ -286,6 +318,8 @@ def _build_curves_dataframe(rows: list[dict[str, Any]], g_value_m: float) -> pd.
             "total_length_m": total_len,
             "circular_length_m": circular_len,
             "transition_length_m": ls_m,
+            "tangent_length_m": tangent,
+            "speed_kmph": speed if speed is not None and speed > 0.0 else None,
             "radius_m": radius_m,
             "degree": degree if degree is not None else np.nan,
             "deflection_deg": _safe_float(item.get("deflectionDeg")) or 0.0,
@@ -798,21 +832,23 @@ class GreenfieldDBRepository:
         cur.execute(sql, (version_id,))
         return _build_band_points_dataframe(list(cur.fetchall()), self.alias_map)
 
-    def _fetch_curves(self, cur: Any, version_id: str) -> pd.DataFrame:
+    def _fetch_curves(self, cur: Any, version_id: str, version_notes: Optional[str] = None) -> pd.DataFrame:
         """Fetch horizontal track curves from lsection_curves."""
         sql = """
             SELECT
                 "trackType", "trackName", "curveNo",
                 "startChainage", "endChainage", "lengthM",
                 "radiusM", degree, "deflectionDeg",
-                "cantMm", "transitionLengthM", direction
-            FROM public.lsection_curves
+                "cantMm", "transitionLengthM", direction,
+                to_jsonb(c)->>'speedKmph' AS "speedKmph",
+                to_jsonb(c)->>'tangentLengthM' AS "tangentLengthM"
+            FROM public.lsection_curves c
             WHERE "versionId" = %s
               AND "auditStatus" = 'ACTIVE'
             ORDER BY "startChainage" ASC
         """
         cur.execute(sql, (version_id,))
-        return _build_curves_dataframe(list(cur.fetchall()), self.g_value_m)
+        return _build_curves_dataframe(list(cur.fetchall()), self.g_value_m, version_notes)
 
     def _fetch_gradients(self, cur: Any, version_id: str) -> pd.DataFrame:
         """Fetch vertical gradient segments from lsection_gradients."""
@@ -901,7 +937,7 @@ class GreenfieldDBRepository:
                 with self._open_cursor(conn) as cur:
                     project_meta, version_meta = self._fetch_version_and_project(cur, clean_version_id)
                     band_points_df = self._fetch_band_points(cur, clean_version_id)
-                    curves_df = self._fetch_curves(cur, clean_version_id)
+                    curves_df = self._fetch_curves(cur, clean_version_id, version_meta.notes)
                     gradients_df = self._fetch_gradients(cur, clean_version_id)
                     stations_df = self._fetch_stations(cur, project_meta.lsection_id)
                     bridges_df = self._fetch_project_bridges(cur, project_meta.project_id)

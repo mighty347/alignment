@@ -24,6 +24,7 @@ Author   : Railway ESP Generator
 from __future__ import annotations
 
 import math
+from io import StringIO
 import os
 import sys
 import shutil
@@ -58,6 +59,7 @@ from shapely.geometry import LineString
 from modules.plan_drawer import PlanDrawer, PlanResult, ROW_DASHDOT
 from modules.lsection_drawer import LSectionDrawer, LSectionResult
 from modules.esp_drawer import ESPDrawer
+from modules.lsection_dxf_edits import SheetDrawingEdits
 from utils.logger import get_logger
 
 try:
@@ -134,6 +136,7 @@ class CompositeDrawer:
         self.generate_complete_profile: bool = bool(drawing_cfg.get("generate_complete_profile", True))
         self.generate_sheet_drawings: bool = bool(drawing_cfg.get("generate_sheet_drawings", True))
         self.export_pdf: bool = bool(drawing_cfg.get("export_pdf", True))
+        self.preview_first_sheet = bool(drawing_cfg.get("preview_first_sheet", False))
         self.pdf_dpi: int = int(drawing_cfg.get("pdf_dpi", 150))
 
         if self.template:
@@ -148,6 +151,19 @@ class CompositeDrawer:
             self.v_scale: float = float(drawing_cfg.get("profile_v_scale", 500.0))
             self.plan_scale: float = float(drawing_cfg.get("plan_scale", 5000.0))
             self.max_sheet_length_m: float = float(drawing_cfg.get("max_lsection_length_m", 5000.0))
+
+        self.saved_bands = self.template.saved_bands_viewport if self.template else None
+        self.saved_template_graphics = None
+        if self.saved_bands is not None:
+            label_width = self.template.sidebar.label_column_width_mm
+            profile_width = min(self.saved_bands.w, self.template.profile_viewport.w) - label_width
+            plan_width = self.template.plan_viewport.w - label_width
+            if min(profile_width, plan_width) <= 0:
+                raise ValueError("The plan and profile must be wider than the label column.")
+            capacity_m = min(profile_width * self.h_scale, plan_width * self.plan_scale) / 1000.0
+            self.max_sheet_length_m = min(self.max_sheet_length_m, capacity_m) if self.max_sheet_length_m > 0 else capacity_m
+            if self.template.sidebar.drawing_dxf:
+                self.saved_template_graphics = ezdxf.read(StringIO(self.template.sidebar.drawing_dxf))
 
         # Specialized sub-drawers
         self.plan_drawer = PlanDrawer(self.config)
@@ -276,7 +292,7 @@ class CompositeDrawer:
 
         return doc, msp
 
-    def _apply_modelspace_scaling(self, msp: Any) -> None:
+    def _apply_modelspace_scaling(self, msp: Any) -> float:
         """Apply global modelspace post-scaling so that 1 CAD unit = 1.0 ground metre."""
         drawing_cfg = self.config.get("drawing", {})
         auto_scale = bool(drawing_cfg.get("auto_scale_to_ground_meters", False))
@@ -298,6 +314,7 @@ class CompositeDrawer:
                         entity.dxf.ltscale *= scale_factor
                 except Exception as exc:
                     self.logger.debug("Skipping scaling for entity %s: %s", entity.dxftype(), exc)
+        return scale_factor
 
     def _export_to_pdf(self, dxf_path: Path, pdf_path: Path) -> Optional[Path]:
         """Export DXF drawing to vector PDF format using ezdxf matplotlib backend."""
@@ -416,6 +433,20 @@ class CompositeDrawer:
 
         splits: list[float] = [start_chainage_m]
         curr_start = start_chainage_m
+        if self.saved_bands is not None:
+            # Keep each range within the fixed plotting width. Move the split before
+            # a curve when doing so lets the next sheet contain the whole curve.
+            while curr_start < total_length_m:
+                end = min(curr_start + max_len, total_length_m)
+                if end < total_length_m:
+                    for tptc, ctpt, _ in sorted(curve_intervals):
+                        if curr_start < tptc < end < ctpt and ctpt - tptc <= max_len:
+                            end = tptc
+                            break
+                splits.append(end)
+                curr_start = end
+            return list(zip(splits, splits[1:]))
+
         while curr_start < total_length_m - 200.0:
             cand_end = curr_start + max_len
             if cand_end >= total_length_m - 200.0:
@@ -496,6 +527,7 @@ class CompositeDrawer:
 
             dxf_paths: list[Path] = []
             sheets_meta: list[dict[str, Any]] = []
+            preview_sheet = self.config.get("drawing", {}).get("preview_sheet_index")
             brownfield = self.config.get("project", {}).get("mode") == "brownfield"
             existing_tracks = getattr(brownfield_tracks, "existing_tracks", ())
             existing_row_line = existing_tracks[0].alignment.alignment_line if existing_tracks else None
@@ -520,6 +552,15 @@ class CompositeDrawer:
 
                 # Setup combined DXF document
                 doc, msp = self._setup_composite_document()
+                drawing_edits = (
+                    SheetDrawingEdits(start_ch, end_ch, self.template.sidebar.preview_edits)
+                    if self.saved_bands is not None else None
+                )
+                def visible(view: str) -> bool:
+                    edit = drawing_edits.edits.get(f"view:{view}") if drawing_edits else None
+                    return edit is None or not edit.hidden
+
+                show_profile, show_plan, show_bands = visible("elv"), visible("plan"), visible("hydraulic")
 
                 draw_length_m = max(1.0, float(ch_c[-1] - ch_c[0])) if len(ch_c) > 0 else 5000.0
                 label_width = 80.0
@@ -540,7 +581,45 @@ class CompositeDrawer:
                 )
                 data_band_h = sum(float(band.get("height_mm", self.esp_drawer.row_height)) for band in active_bands)
 
-                if self.template:
+                if self.saved_bands is not None:
+                    tpl = self.template
+                    pv, plv, bands = tpl.profile_viewport, tpl.plan_viewport, self.saved_bands
+                    sheet_width, sheet_height = tpl.sheet_width_mm, tpl.sheet_height_mm
+                    margin_sheet = margin_top = 15.0
+                    label_width = tpl.sidebar.label_column_width_mm
+                    sidebar_width = tpl.sidebar_width_mm
+                    sidebar_x0 = sheet_width - sidebar_width
+                    sidebar_x1 = sheet_width - margin_sheet
+                    origin_x = pv.x + label_width
+                    draw_len_mm = (end_ch - start_ch) * 1000.0 / self.h_scale
+                    profile_origin_y = sheet_height - pv.y - pv.h
+                    profile_top_y = sheet_height - pv.y
+                    data_origin_y = sheet_height - bands.y
+                    if show_bands and data_band_h > bands.h + 1e-3:
+                        raise ValueError(f"Sheet {sheet_index}: data bands need {data_band_h - bands.h:.1f} mm more space.")
+                    plan_bot_y = sheet_height - plv.y - plv.h
+                    plan_top_y = sheet_height - plv.y
+                    plan_origin_y = (plan_top_y + plan_bot_y) / 2.0
+                    plan_area_h = plv.h
+
+                    elevations = [float(v) for v in np.concatenate((egl_c, fl_c)) if np.isfinite(v) and v != 0]
+                    for col in ("existing_rail_level_m", "existing_formation_level_m",
+                                "proposed_rail_level_m", "erl_dn_m", "prl_4th_m", "pfl_4th_m"):
+                        if col in sheet_prof_df:
+                            levels = pd.to_numeric(sheet_prof_df[col], errors="coerce")
+                            elevations.extend(float(v) for v in levels if np.isfinite(v) and v != 0)
+                    lowest, highest = (min(elevations), max(elevations)) if elevations else (0.0, 0.0)
+                    rl_span = pv.h * self.v_scale / 1000.0
+                    minimum_datum = highest - rl_span
+                    datum_elev = pv.custom_datum_m
+                    if datum_elev is None:
+                        datum_elev = max(tpl.calculate_datum_elevation(lowest), minimum_datum)
+                    if show_profile and elevations and not minimum_datum - 1e-6 <= datum_elev <= lowest + 1e-6:
+                        raise ValueError(
+                            f"Sheet {sheet_index}: profile elevations do not fit the saved graph and datum. "
+                            "Adjust the graph height, vertical scale or datum in the template."
+                        )
+                elif self.template:
                     sheet_width = float(self.template.sheet_width_mm)
                     sheet_height = float(self.template.sheet_height_mm)
                     sidebar_width = float(self.template.sidebar_width_mm)
@@ -593,10 +672,8 @@ class CompositeDrawer:
                     if brownfield:
                         plan_bot_y = max(plan_bot_y, plv_bot_y)
                     plan_top_y = min(sheet_height - margin_top, plv_top_y)
-                    min_plan_h = max(float(plv.h), float(self.config.get("drawing", {}).get("min_plan_height_mm", 120.0)))
-                    if (plan_top_y - plan_bot_y) < min_plan_h:
-                        sheet_height = plan_bot_y + min_plan_h + margin_top
-                        plan_top_y = sheet_height - margin_top
+                    if plan_top_y <= plan_bot_y:
+                        raise ValueError("The plan and profile do not fit the saved sheet length.")
                     plan_area_h = plan_top_y - plan_bot_y
                     plan_origin_y = (plan_bot_y + plan_top_y) / 2.0
                 else:
@@ -651,7 +728,7 @@ class CompositeDrawer:
                     datum_elev = math.floor((lowest_egl_fb - 10.0) / 5.0) * 5.0
 
                 # ── 1. Render Bottom L-Section Profile & 10 Data Bands via LSectionDrawer ──
-                self.lsection_drawer.draw_profile_and_bands_onto_composite_sheet(
+                band_entity_range = self.lsection_drawer.draw_profile_and_bands_onto_composite_sheet(
                     msp=msp,
                     chainages=ch_c,
                     egl=egl_c,
@@ -672,6 +749,13 @@ class CompositeDrawer:
                     align_res=align_res,
                     template=self.template,
                     active_bands=active_bands,
+                    bands_origin_x=self.saved_bands.x + label_width if self.saved_bands is not None else None,
+                    bands_width=self.saved_bands.w - label_width if self.saved_bands is not None else None,
+                    fixed_profile=self.saved_bands is not None,
+                    drawing_edits=drawing_edits,
+                    show_profile=show_profile,
+                    show_bands=show_bands,
+                    capture_band_entities=self.saved_bands is not None and preview_sheet is not None,
                 )
 
                 # Determine alignment EPSG CRS
@@ -688,25 +772,16 @@ class CompositeDrawer:
                 y_lsec_title = (profile_top_y + plan_bot_y) / 2.0 + 10.0
                 ul_half_w = 20.0
 
-                msp.add_text(
-                    "L - SECTION",
-                    dxfattribs={
-                        "height": 4.5,
-                        "layer": "BORDER",
-                        "style": "ESP_STYLE",
-                        "color": self.COL_BLACK,
-                    }
-                ).set_placement((center_x, y_lsec_title), align=TextEntityAlignment.BOTTOM_CENTER)
-
-                msp.add_line(
-                    (center_x - ul_half_w, y_lsec_title - 1.2),
-                    (center_x + ul_half_w, y_lsec_title - 1.2),
-                    dxfattribs={
-                        "layer": "BORDER",
-                        "color": self.COL_BLACK,
-                        "lineweight": 25,
-                    }
-                )
+                if self.saved_bands is None:
+                    msp.add_text(
+                        "L - SECTION",
+                        dxfattribs={"height": 4.5, "layer": "BORDER", "style": "ESP_STYLE", "color": self.COL_BLACK},
+                    ).set_placement((center_x, y_lsec_title), align=TextEntityAlignment.BOTTOM_CENTER)
+                    msp.add_line(
+                        (center_x - ul_half_w, y_lsec_title - 1.2),
+                        (center_x + ul_half_w, y_lsec_title - 1.2),
+                        dxfattribs={"layer": "BORDER", "color": self.COL_BLACK, "lineweight": 25},
+                    )
 
                 # ── 2. Render Top 2D Plan View with Multi-Layer Geometry via PlanDrawer ──
                 plan_transform = self.plan_drawer.draw_plan_onto_composite_sheet(
@@ -715,11 +790,11 @@ class CompositeDrawer:
                     ip_df=ip_c,
                     start_ch=start_ch,
                     end_ch=end_ch,
-                    origin_x=origin_x,
+                    origin_x=plv.x + label_width if self.saved_bands is not None else origin_x,
                     plan_origin_y=plan_origin_y,
                     plan_bot_y=plan_bot_y,
                     plan_top_y=plan_top_y,
-                    draw_len_mm=draw_len_mm,
+                    draw_len_mm=(end_ch - start_ch) * 1000.0 / self.plan_scale if self.saved_bands is not None else draw_len_mm,
                     sheet_width=sheet_width,
                     sheet_height=sheet_height,
                     margin_right=sidebar_width + margin_sheet + sidebar_gap,
@@ -732,7 +807,9 @@ class CompositeDrawer:
                     align_res=align_res,
                     align_start_ch=base_start_ch,
                     existing_row_line=existing_row_line,
-                )
+                    viewport=plv if self.saved_bands is not None else None,
+                    drawing_edits=drawing_edits,
+                ) if show_plan else None
 
                 # ── 2b. Render Brownfield Multi-Track Plan & Profile Overlays ──
                 if brownfield_tracks is not None or any(
@@ -755,10 +832,20 @@ class CompositeDrawer:
                         plan_bot_y=plan_bot_y,
                         plan_top_y=plan_top_y,
                         plan_transform=plan_transform,
+                        show_profile=show_profile,
+                        show_plan=show_plan,
                     )
 
                 # ── 3. Render Standard 153mm Right Sidebar Panel ──
-                if not self.config.get("drawing", {}).get("preview_skip_sidebar", False):
+                if self.saved_bands is not None:
+                    if show_profile:
+                        msp.add_lwpolyline(
+                            [(pv.x, profile_origin_y), (pv.x + pv.w, profile_origin_y),
+                             (pv.x + pv.w, profile_top_y), (pv.x, profile_top_y)],
+                            close=True, dxfattribs={"layer": "BORDER", "color": self.COL_BLACK},
+                        )
+                    self._draw_saved_template_boxes(msp, sheet_height)
+                elif not self.config.get("drawing", {}).get("preview_skip_sidebar", False):
                     self._draw_right_sidebar(
                         msp=msp,
                         x0=sidebar_x0,
@@ -778,7 +865,10 @@ class CompositeDrawer:
                     )
 
                 # ── 4. Post-Scale Modelspace to True Ground Metres (1 CAD unit = 1.0 m) ──
-                self._apply_modelspace_scaling(msp)
+                units_per_mm = self._apply_modelspace_scaling(msp)
+                if self.saved_bands is not None:
+                    doc.header["$LIMMAX"] = (sheet_width * units_per_mm, sheet_height * units_per_mm)
+                    doc.header["$EXTMAX"] = (*doc.header["$LIMMAX"], 0.0)
 
                 saved = False
                 final_path = dxf_sheet_path
@@ -804,20 +894,38 @@ class CompositeDrawer:
                     if pdf_res and pdf_res.exists():
                         pdf_final_path = str(pdf_res)
 
-                return {
+                sheet_meta = {
                     "sheet_index": sheet_index,
                     "start_ch": start_ch,
                     "end_ch": end_ch,
+                    "datum_elev": datum_elev,
+                    "paper_width_mm": sheet_width,
+                    "paper_height_mm": sheet_height,
+                    "units_per_mm": units_per_mm,
+                    "editable_parts": drawing_edits.manifest(msp) if drawing_edits else [],
                     "dxf_path": str(final_path),
                     "pdf_path": pdf_final_path,
                 }
+                if band_entity_range is not None:
+                    sheet_meta["data_bands"] = {
+                        "entityRange": band_entity_range,
+                        "rows": [
+                            {
+                                "templateIndex": band.get("template_index"),
+                                "heightMm": float(band.get("height_mm", self.esp_drawer.row_height)),
+                            } for band in active_bands
+                        ],
+                    }
+                return sheet_meta
 
             sheet_dxf_paths: list[Path] = []
             sheet_pdf_paths: list[Path] = []
             # ── 1. Complete Continuous Composite Drawing (Full Length DXF) ───
             complete_dxf_path = self.comp_dir / f"{output_prefix}.dxf"
             saved_complete_dxf: Optional[Path] = None
-            should_gen_complete = self.generate_complete_profile or (self.max_sheet_length_m <= 0.0)
+            should_gen_complete = preview_sheet is None and not self.preview_first_sheet and self.saved_bands is None and (
+                self.generate_complete_profile or self.max_sheet_length_m <= 0.0
+            )
 
             if should_gen_complete:
                 self.logger.info(
@@ -839,14 +947,23 @@ class CompositeDrawer:
                 self.logger.info("Saved Complete Composite DXF: %s", complete_meta["dxf_path"])
 
             # ── 2. Multi-Sheet Chunked Drawings (Smart Curve-Aware Sheet Splits) ─────────
-            should_gen_sheets = self.generate_sheet_drawings and (self.max_sheet_length_m > 0.0)
+            should_gen_sheets = self.preview_first_sheet or (
+                (self.generate_sheet_drawings or self.saved_bands is not None or preview_sheet is not None)
+                and self.max_sheet_length_m > 0.0
+            )
             if should_gen_sheets:
                 ip_df = getattr(hgeom_res, "ip_dataframe", None) if hgeom_res is not None else None
                 sheet_ranges = self._compute_smart_sheet_splits(
                     total_length_m, ip_df=ip_df, start_chainage_m=base_start_ch
                 )
+                if self.preview_first_sheet and preview_sheet is None:
+                    sheet_ranges = sheet_ranges[:1]
                 num_sheets = len(sheet_ranges)
+                if preview_sheet is not None and not 1 <= preview_sheet <= num_sheets:
+                    raise ValueError(f"Sheet {preview_sheet} is outside the generated range of {num_sheets} sheets.")
                 for i, (start_ch, end_ch) in enumerate(sheet_ranges):
+                    if preview_sheet is not None and i + 1 != preview_sheet:
+                        continue
                     sheet_name = f"{output_prefix}_sheet{i+1}_km{start_ch/1000.0:.1f}-{end_ch/1000.0:.1f}"
                     dxf_sheet_path = self.comp_dir / f"{sheet_name}.dxf"
 
@@ -874,7 +991,7 @@ class CompositeDrawer:
                 pdf_path=primary_pdf,
                 pdf_paths=sheet_pdf_paths,
                 metadata={
-                    "num_sheets": len(dxf_paths),
+                    "num_sheets": num_sheets if should_gen_sheets else len(dxf_paths),
                     "total_length_m": total_length_m,
                     "sheets": sheets_meta,
                     "complete_dxf_path": str(saved_complete_dxf) if saved_complete_dxf is not None else None,
@@ -1102,6 +1219,44 @@ class CompositeDrawer:
         import re
         cleaned = re.sub(r"</?(?:u|b)>", "", str(raw_text or ""), flags=re.IGNORECASE)
         return re.sub(r"</?c(?:=#[0-9a-fA-F]{6})?>", "", cleaned, flags=re.IGNORECASE)
+
+    def _draw_saved_template_boxes(self, msp: Any, sheet_height: float) -> None:
+        if self.saved_template_graphics is not None:
+            from ezdxf import xref
+
+            loader = xref.Loader(self.saved_template_graphics, msp.doc, xref.ConflictPolicy.NUM_PREFIX)
+            allowed = {"LINE", "LWPOLYLINE", "CIRCLE", "ARC", "TEXT", "MTEXT", "SOLID", "HATCH"}
+            if any(entity.dxftype() not in allowed for entity in self.saved_template_graphics.modelspace()):
+                raise ValueError("Saved template graphics contain an unsupported DXF entity.")
+            loader.load_modelspace(msp)
+            loader.execute()
+            return
+
+        for box in getattr(self.template.sidebar, "boxes", None) or []:
+            if not isinstance(box, dict):
+                continue
+            kind = box.get("kind")
+            if kind == "view" or box.get("sectionKey") == "hydraulic" or box.get("id") in ("box-bands", "box-wr-bands"):
+                continue
+            x, y, w, h = (float(box.get(key, 0) or 0) for key in ("x", "y", "w", "h"))
+            if w <= 0 or h <= 0:
+                continue
+            top, bottom = sheet_height - y, sheet_height - y - h
+            if box.get("previewElement") == "divider" or kind == "divider":
+                color = self.esp_drawer._template_rgb(box.get("strokeColor"))
+                lineweight = round(float(box.get("strokeWidthMm") or 0.18) * 100)
+                lineweight = min(ezdxf.lldxf.const.VALID_DXF_LINEWEIGHTS, key=lambda v: abs(v - lineweight))
+                if box.get("dividerDirection") == "vertical":
+                    start, end = (x + w / 2, bottom), (x + w / 2, top)
+                else:
+                    start, end = (x, top - h / 2), (x + w, top - h / 2)
+                entity = msp.add_line(start, end, dxfattribs={"layer": "BORDER", "lineweight": lineweight})
+                if color is not None:
+                    entity.rgb = color
+            elif box.get("tableColumns") or box.get("tableRows"):
+                self._draw_sidebar_table_box(msp, box, x, bottom, x + w, top, self.COL_BLACK)
+            else:
+                self._draw_sidebar_text_box(msp, box, x, bottom, x + w, top, self.COL_BLACK)
 
     def _extract_sidebar_boxes(self) -> list[dict[str, Any]]:
         """Filter template.sidebar.boxes to right-sidebar items only."""
@@ -1521,6 +1676,8 @@ class CompositeDrawer:
         plan_bot_y: float,
         plan_top_y: float,
         plan_transform: Optional[Any] = None,
+        show_profile: bool = True,
+        show_plan: bool = True,
     ) -> None:
         """Render multi-track Brownfield Plan lines and 4th-line / dual-existing profile curves."""
         bf_cfg = self.config.get("brownfield", {})
@@ -1541,14 +1698,18 @@ class CompositeDrawer:
                 )
 
         # 1. Profile overlays (Existing DN, Proposed 4th Line PFL/PRL)
-        if not sheet_prof_df.empty and "chainage_m" in sheet_prof_df.columns and self.h_scale > 0 and self.v_scale > 0:
+        if show_profile and not sheet_prof_df.empty and "chainage_m" in sheet_prof_df.columns and self.h_scale > 0 and self.v_scale > 0:
             ch_vals = sheet_prof_df["chainage_m"].to_numpy(dtype=float)
             x_scale = 1000.0 / float(self.h_scale)
             y_scale = 1000.0 / float(self.v_scale)
+            # Give the preview separate layer names for the plan and the profile.
+            fourth_profile_layer = "PROFILE_4TH_TRACK" if self.preview_first_sheet else "PROPOSED_4TH_TRACK"
+            if self.preview_first_sheet and fourth_profile_layer not in doc.layers:
+                doc.layers.add(name=fourth_profile_layer, color=int(prof_styles.get("prl_4th_color", 6)))
             extra_series = [
                 ("erl_dn_m", "PROFILE_ERL", int(prof_styles.get("erl_color", 7)), 20),
-                ("pfl_4th_m", "PROPOSED_4TH_TRACK", int(prof_styles.get("pfl_4th_color", 6)), 30),
-                ("prl_4th_m", "PROPOSED_4TH_TRACK", int(prof_styles.get("prl_4th_color", 6)), 20),
+                ("pfl_4th_m", fourth_profile_layer, int(prof_styles.get("pfl_4th_color", 6)), 30),
+                ("prl_4th_m", fourth_profile_layer, int(prof_styles.get("prl_4th_color", 6)), 20),
             ]
             for col_name, layer_name, col_aci, lw in extra_series:
                 if col_name not in sheet_prof_df.columns:
@@ -1569,7 +1730,7 @@ class CompositeDrawer:
                     msp.add_lwpolyline(pts, dxfattribs={"layer": layer_name, "color": col_aci, "lineweight": lw})
 
         # 2. Plan View multi-track overlays (Existing UP/DN + Proposed 4th line)
-        if brownfield_tracks is None:
+        if not show_plan or brownfield_tracks is None:
             return
 
         from modules.corridor_mode_config import PlanRenderingPolicy

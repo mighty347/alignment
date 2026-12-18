@@ -5,6 +5,7 @@ Purpose: FastAPI APIRouter for DB-driven Brownfield Composite Plan & L-Section
 
 Endpoints:
     GET  /api/v1/brownfield/composite/preview/{version_id}
+    POST /api/v1/brownfield/composite/preview-dxf
     POST /api/v1/brownfield/composite/generate
     GET  /api/v1/brownfield/composite/jobs/{job_id}
     GET  /api/v1/brownfield/composite/jobs/{job_id}/stream
@@ -18,6 +19,7 @@ import copy
 import json
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
 import yaml
@@ -36,16 +38,18 @@ from .brownfield_models import (
 from .job_manager import brownfield_job_manager
 from greenfield.greenfield_router import (
     _collect_sheet_records,
+    _composite_preview_response,
     _format_local_url,
     _stage_bundle_dataframes,
 )
 from modules.brownfield_track_loader import (
+    BrownfieldTracksBundle,
     extract_kmls_from_version_notes,
     load_brownfield_tracks,
     resolve_scope_requirements,
     validate_brownfield_kml_counts,
 )
-from modules.composite_drawer import CompositeDrawer
+from modules.composite_drawer import CompositeDrawer, CompositeDrawerError
 from modules.greenfield_db_repository import (
     GreenfieldDBBundle,
     GreenfieldDBError,
@@ -292,8 +296,73 @@ def _fetch_template(repo: GreenfieldDBRepository, template_id: Optional[str]) ->
                     "isDefault": bool(row[12]),
                 }, context={"fit_bands_on_render": True})
     except Exception as exc:
+        if template_id:
+            raise ValueError(f"Could not load saved sheet template {template_id}: {exc}") from exc
         logger.warning("Failed to fetch brownfield template '%s': %s", template_id, exc)
         return None
+
+
+def _resolve_brownfield_template(
+    repo: GreenfieldDBRepository, payload: BrownfieldCompositeGenerateRequest,
+) -> Optional[Any]:
+    active_template = payload.template
+    if isinstance(active_template, dict) and active_template:
+        from template_models import LSectionSheetTemplate
+
+        return LSectionSheetTemplate.model_validate(
+            active_template, context={"fit_bands_on_render": True},
+        )
+    template = active_template or _fetch_template(repo, payload.template_id)
+    if payload.template_id and template is None:
+        raise ValueError(f"Saved sheet template {payload.template_id} was not found.")
+    return template
+
+
+def _stage_brownfield_drawing(
+    payload: BrownfieldCompositeGenerateRequest,
+    bundle: GreenfieldDBBundle,
+    scope: BrownfieldScope,
+    storage_mgr: S3StorageManager,
+    existing_urls: list[str],
+    proposed_urls: list[str],
+    temp_dir: Path,
+    session_dir: Path,
+) -> tuple[dict[str, Any], BrownfieldTracksBundle]:
+    existing_paths: list[Path] = []
+    for idx, url in enumerate(existing_urls, start=1):
+        suffix = Path(url.split("?")[0]).suffix or ".kml"
+        existing_paths.append(storage_mgr.download_file(url, temp_dir / f"existing_{idx}{suffix}"))
+
+    proposed_paths: list[Path] = []
+    for idx, url in enumerate(proposed_urls, start=1):
+        suffix = Path(url.split("?")[0]).suffix or ".kml"
+        proposed_paths.append(storage_mgr.download_file(url, temp_dir / f"proposed_{idx}{suffix}"))
+
+    topo_local: Optional[Path] = None
+    if bundle.version_meta.topo_kml_url:
+        url = bundle.version_meta.topo_kml_url
+        suffix = Path(url.split("?")[0]).suffix or ".kml"
+        topo_local = storage_mgr.download_file(url, temp_dir / f"topomap{suffix}")
+
+    tracks = load_brownfield_tracks(
+        config=BASE_CONFIG,
+        scope=scope.value,
+        existing_kml_paths=existing_paths,
+        proposed_kml_paths=proposed_paths,
+    )
+    default_speed = float(BASE_CONFIG.get("railway", {}).get("design_speed", 130.0))
+    staged_paths = _stage_bundle_dataframes(bundle, temp_dir / "staged", default_speed)
+    session_cfg = _build_brownfield_session_config(
+        base_cfg=BASE_CONFIG,
+        bundle=bundle,
+        payload=payload,
+        scope=scope,
+        session_dir=session_dir,
+        staged_paths=staged_paths,
+        primary_kml_path=proposed_paths[0],
+        topo_path=topo_local,
+    )
+    return session_cfg, tracks
 
 
 def _execute_brownfield_composite_job(
@@ -315,56 +384,14 @@ def _execute_brownfield_composite_job(
         brownfield_job_manager.emit_event(job_id, "status", {"status": "processing", "progress_percent": 10})
         bundle = repo.load_version_bundle(payload.version_id)
 
-        active_template = payload.template
-        if active_template and isinstance(active_template, dict):
-            from template_models import LSectionSheetTemplate
-            active_template = LSectionSheetTemplate.model_validate(
-                active_template, context={"fit_bands_on_render": True},
-            )
-        if not active_template:
-            active_template = _fetch_template(repo, payload.template_id)
-
+        active_template = _resolve_brownfield_template(repo, payload)
         scope = _resolve_scope(None, active_template)
         existing_urls, proposed_urls = _merge_track_kmls(payload, bundle)
         validate_brownfield_kml_counts(BASE_CONFIG, scope.value, existing_urls, proposed_urls)
 
         brownfield_job_manager.emit_event(job_id, "status", {"progress_percent": 25})
-        existing_paths: list[Path] = []
-        for idx, url in enumerate(existing_urls):
-            suffix = Path(url.split("?")[0]).suffix or ".kml"
-            existing_paths.append(storage_mgr.download_file(url, temp_dir / f"existing_{idx + 1}{suffix}"))
-
-        proposed_paths: list[Path] = []
-        for idx, url in enumerate(proposed_urls):
-            suffix = Path(url.split("?")[0]).suffix or ".kml"
-            proposed_paths.append(storage_mgr.download_file(url, temp_dir / f"proposed_{idx + 1}{suffix}"))
-
-        topo_local: Optional[Path] = None
-        if bundle.version_meta.topo_kml_url:
-            topo_suffix = Path(bundle.version_meta.topo_kml_url.split("?")[0]).suffix or ".kml"
-            topo_local = storage_mgr.download_file(
-                bundle.version_meta.topo_kml_url,
-                temp_dir / f"topomap{topo_suffix}",
-            )
-
-        tracks_bundle = load_brownfield_tracks(
-            config=BASE_CONFIG,
-            scope=scope.value,
-            existing_kml_paths=existing_paths,
-            proposed_kml_paths=proposed_paths,
-        )
-
-        default_speed = float(BASE_CONFIG.get("railway", {}).get("design_speed", 130.0))
-        staged_paths = _stage_bundle_dataframes(bundle, temp_dir / "staged", default_speed)
-        session_cfg = _build_brownfield_session_config(
-            base_cfg=BASE_CONFIG,
-            bundle=bundle,
-            payload=payload,
-            scope=scope,
-            session_dir=session_dir,
-            staged_paths=staged_paths,
-            primary_kml_path=proposed_paths[0],
-            topo_path=topo_local,
+        session_cfg, tracks_bundle = _stage_brownfield_drawing(
+            payload, bundle, scope, storage_mgr, existing_urls, proposed_urls, temp_dir, session_dir,
         )
 
         brownfield_job_manager.emit_event(job_id, "status", {"progress_percent": 55})
@@ -380,7 +407,7 @@ def _execute_brownfield_composite_job(
         s3_bucket = payload.s3_output_bucket or (
             s3_cfg.get("default_bucket") if s3_cfg.get("upload_outputs_to_s3") else None
         )
-        s3_prefix = payload.s3_output_prefix or f"brownfield/{scope.value}/{bundle.project_meta.project_id}/{payload.version_id}"
+        s3_prefix = payload.s3_output_prefix or f"brownfield/{scope.value}/{bundle.project_meta.project_id}/{payload.version_id}/{job_id}"
 
         db_records, raw_sheet_items, version_dxf_url = _collect_sheet_records(
             comp_res=comp_res,
@@ -422,6 +449,68 @@ def _execute_brownfield_composite_job(
             shutil.rmtree(temp_dir, ignore_errors=True)
         if cleanup_session_dir and session_dir.exists():
             shutil.rmtree(session_dir, ignore_errors=True)
+
+
+def _render_brownfield_dxf_preview(
+    payload: BrownfieldCompositeGenerateRequest,
+    bundle: Optional[GreenfieldDBBundle] = None,
+) -> dict[str, Any]:
+    try:
+        repo = _create_repository(BASE_CONFIG)
+        bundle = bundle if bundle is not None else repo.load_version_bundle(payload.version_id)
+        template = _resolve_brownfield_template(repo, payload)
+        existing_urls, proposed_urls = _collect_bundle_track_kmls(bundle)
+        scope = _resolve_scope(None, template)
+        if scope == BrownfieldScope.DOUBLING:
+            if len(proposed_urls) >= 2:
+                scope = BrownfieldScope.QUADRUPLING
+            elif len(existing_urls) >= 2:
+                scope = BrownfieldScope.TRIPLING
+        validate_brownfield_kml_counts(BASE_CONFIG, scope.value, existing_urls, proposed_urls)
+        storage = _create_storage_manager(BASE_CONFIG)
+
+        with TemporaryDirectory(prefix="brownfield-dxf-preview-") as preview_folder:
+            preview_dir = Path(preview_folder)
+            session_cfg, tracks = _stage_brownfield_drawing(
+                payload, bundle, scope, storage, existing_urls, proposed_urls,
+                preview_dir / "inputs", preview_dir / "drawing",
+            )
+            session_cfg["drawing"].update(
+                generate_complete_profile=False,
+                generate_sheet_drawings=True,
+                export_pdf=False,
+                preview_skip_sidebar=payload.preview_sheet_index is None,
+                preview_first_sheet=payload.preview_sheet_index is None,
+                preview_sheet_index=payload.preview_sheet_index,
+            )
+            drawer = _create_composite_drawer(session_cfg, template=template)
+            result = drawer.generate_from_inputs(output_prefix="preview", brownfield_tracks=tracks)
+            composite = result.get("composite_result")
+            if composite is None:
+                raise RuntimeError("CompositeDrawer did not produce a preview sheet.")
+            return _composite_preview_response(
+                payload, composite, Path(composite.dxf_path).read_text(encoding="utf-8", errors="replace"),
+            )
+    except VersionNotFoundError as err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err)) from err
+    except GreenfieldDBError as err:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(err)) from err
+    except (ValueError, CompositeDrawerError) as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    except Exception as err:
+        logger.exception("Brownfield DXF preview failed for version %s", payload.version_id)
+        raise HTTPException(status_code=500, detail="Brownfield DXF preview generation failed.") from err
+
+
+@router.post("/preview-dxf")
+async def preview_brownfield_composite_dxf(payload: BrownfieldCompositeGenerateRequest) -> dict[str, Any]:
+    """Render one Brownfield DXF sheet from the saved corridor version."""
+    try:
+        payload.version_id = _validate_uuid(payload.version_id, "version_id")
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err)) from err
+
+    return await asyncio.to_thread(_render_brownfield_dxf_preview, payload)
 
 
 @router.get("/preview/{version_id}", response_model=BrownfieldPreviewResponse)

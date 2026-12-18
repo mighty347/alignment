@@ -95,6 +95,7 @@ class BrownfieldCompositeGenerateRequest(GeometryBandStyles):
     start_chainage_m: Optional[float] = Field(None)
     end_chainage_m: Optional[float] = Field(None)
     generate_complete_profile: bool = Field(False)
+    preview_sheet_index: Optional[int] = Field(None, ge=1)
     generate_sheet_drawings: bool = Field(True)
     export_pdf: bool = Field(False)
     s3_output_bucket: Optional[str] = Field(None)

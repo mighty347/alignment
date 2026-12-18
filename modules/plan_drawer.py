@@ -2895,18 +2895,29 @@ class PlanDrawer:
         align_res: Optional[Any] = None,
         align_start_ch: Optional[float] = None,
         existing_row_line: Optional[LineString] = None,
+        viewport: Optional[Any] = None,
+        drawing_edits: Optional[Any] = None,
     ) -> Optional[Any]:
         """Render the 2D Plan View (track centerline, 100m ticks, curve callouts, table, north arrow, topo layer)
         onto the top section of a shared composite DXF sheet.
         """
+        border_x = viewport.x if viewport is not None else origin_x
+        border_right = viewport.x + viewport.w if viewport is not None else origin_x + draw_len_mm
+        tpl = self.config.get("template") if viewport is not None else None
+        design = getattr(getattr(tpl, "sidebar", None), "lsectionDesignOptions", {}) or {}
+        table_options = getattr(getattr(tpl, "sidebar", None), "planTables", {}) or {}
+        show_tables = design.get("showPlanTables", True) and table_options.get("enabled", True)
+        filter_tables = table_options.get("perSheetFilter", True)
+        table_start = start_ch if filter_tables else -math.inf
+        table_end = end_ch if filter_tables else math.inf
         # Outer Plan Box
         msp.add_lwpolyline(
             [
-                (origin_x, plan_bot_y),
-                (origin_x + draw_len_mm, plan_bot_y),
-                (origin_x + draw_len_mm, plan_top_y),
-                (origin_x, plan_top_y),
-                (origin_x, plan_bot_y),
+                (border_x, plan_bot_y),
+                (border_right, plan_bot_y),
+                (border_right, plan_top_y),
+                (border_x, plan_top_y),
+                (border_x, plan_bot_y),
             ],
             dxfattribs={"layer": "SHEET_BORDER", "color": self.COL_BLACK, "lineweight": 25},
         )
@@ -3184,10 +3195,10 @@ class PlanDrawer:
             _draw_tangent_or_curve_fallback(max(curr_ch, start_ch), end_ch)
 
         # Station Ticks across alignment (every 100m and 1km)
-        tick_interval = self.tick_interval_m if self.tick_interval_m > 0 else 100.0
+        tick_interval = viewport.tick_interval_m if viewport is not None else (self.tick_interval_m if self.tick_interval_m > 0 else 100.0)
         first_tick = math.ceil(start_ch / tick_interval) * tick_interval
         curr_tick = first_tick
-        while curr_tick <= end_ch:
+        while design.get("showPlanStations", True) and curr_tick <= end_ch:
             px, py, heading_rad = _get_pos(curr_tick)
             perp = heading_rad + (math.pi / 2.0)
             nx, ny = math.cos(perp), math.sin(perp)
@@ -3269,7 +3280,7 @@ class PlanDrawer:
             )
 
         # Draw Curve Callouts & Tangent Point Flags
-        if ip_df is not None and not ip_df.empty:
+        if design.get("showPlanCurveLabels", True) and ip_df is not None and not ip_df.empty:
             self._draw_curve_callouts(
                 msp=msp,
                 ip_df=ip_df,
@@ -3337,16 +3348,17 @@ class PlanDrawer:
             "plan_bounds": (
                 origin_x + 5.0,
                 plan_bot_y + 4.0,
-                origin_x + draw_len_mm - 5.0,
+                border_right - 5.0,
                 plan_top_y - 16.0,
             ),
             "collision_mgr": collision_mgr,
         }
 
         # Curve Summary Table (placed in clearest Plan View zone)
-        sheet_curve_df = self._filter_curves_for_sheet(ip_df, start_ch, end_ch)
+        sheet_curve_df = self._filter_curves_for_sheet(ip_df, table_start, table_end)
         curve_table_w = 0.0
-        if not sheet_curve_df.empty:
+        if show_tables and not sheet_curve_df.empty:
+            first_entity = len(msp)
             curve_table_w = sum([14.0, 14.0, 22.0, 22.0, 22.0, 22.0, 20.0, 16.0, 18.0, 18.0, 16.0, 20.0, 20.0, 20.0, 18.0])
             self._draw_curve_table(
                 msp=msp,
@@ -3354,14 +3366,18 @@ class PlanDrawer:
                 x=origin_x + 15.0,
                 y=plan_bot_y + 8.0,
                 anno_scale=1.0,
-                start_ch=start_ch,
-                end_ch=end_ch,
+                start_ch=table_start,
+                end_ch=table_end,
                 table_ctx=table_ctx,
             )
 
+            if drawing_edits:
+                drawing_edits.add(msp, first_entity, "table:curves", "Curve details table", "table")
+
         # Gradient Summary Table (placed in clearest Plan View zone)
         grad_table_w = 0.0
-        if vip_df is not None and not vip_df.empty:
+        if show_tables and vip_df is not None and not vip_df.empty:
+            first_entity = len(msp)
             grad_table_w = sum([14.0, 22.0, 22.0, 18.0, 22.0, 18.0, 18.0, 20.0])
             x_grad = (origin_x + 15.0 + curve_table_w + 10.0) if (not sheet_curve_df.empty) else (origin_x + 15.0)
             self._draw_gradient_table(
@@ -3370,13 +3386,17 @@ class PlanDrawer:
                 x=x_grad,
                 y=plan_bot_y + 8.0,
                 anno_scale=1.0,
-                start_ch=start_ch,
-                end_ch=end_ch,
+                start_ch=table_start,
+                end_ch=table_end,
                 table_ctx=table_ctx,
             )
 
+            if drawing_edits:
+                drawing_edits.add(msp, first_entity, "table:gradients", "Gradient details table", "table")
+
         # Bridge & Structure Summary Table (placed in clearest Plan View zone)
-        if bridge_df is not None and not bridge_df.empty:
+        if show_tables and bridge_df is not None and not bridge_df.empty:
+            first_entity = len(msp)
             x_br = origin_x + 15.0
             if not sheet_curve_df.empty:
                 x_br += curve_table_w + 10.0
@@ -3388,10 +3408,13 @@ class PlanDrawer:
                 x=x_br,
                 y=plan_bot_y + 8.0,
                 anno_scale=1.0,
-                start_ch=start_ch,
-                end_ch=end_ch,
+                start_ch=table_start,
+                end_ch=table_end,
                 table_ctx=table_ctx,
             )
+
+            if drawing_edits:
+                drawing_edits.add(msp, first_entity, "table:bridges", "Bridge details table", "table")
 
         # Plan View Header (Station direction arrows, Underlined PLAN title, and North Arrow)
         if row_labels:
@@ -3403,7 +3426,7 @@ class PlanDrawer:
             msp=msp,
             origin_x=origin_x,
             plan_top_y=plan_top_y,
-            draw_len_mm=draw_len_mm,
+            draw_len_mm=border_right - origin_x,
             from_station=from_st,
             to_station=to_st,
             theta=theta,

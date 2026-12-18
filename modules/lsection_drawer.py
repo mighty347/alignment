@@ -422,48 +422,64 @@ class LSectionDrawer:
         align_res: Optional[Any] = None,
         template: Optional[Any] = None,
         active_bands: Optional[list[dict[str, Any]]] = None,
-    ) -> None:
+        bands_origin_x: Optional[float] = None,
+        bands_width: Optional[float] = None,
+        fixed_profile: bool = False,
+        drawing_edits: Optional[Any] = None,
+        show_profile: bool = True,
+        show_bands: bool = True,
+        capture_band_entities: bool = False,
+    ) -> Optional[tuple[int, int]]:
         """Render the Profile & Data Bands onto the bottom section of a shared composite DXF sheet."""
         from modules.esp_drawer import ESPDrawer
         esp_dr = ESPDrawer(self.config, template=template)
 
         # 1. Profile View (EGL, PFL, Datum, 10m Blue earth fill lines)
-        esp_dr._draw_profile_view(
-            msp=msp,
-            chainages=chainages,
-            egl=egl,
-            fl=fl,
-            origin_x=origin_x,
-            origin_y=profile_origin_y,
-            datum_elev=datum_elev,
-            draw_length_mm=draw_len_mm,
-            label_width=label_width,
-            vip_df=vip_df,
-            align_res=align_res,
-            topo_res=topo_res,
-            ip_df=ip_df,
-            start_ch=start_ch,
-            bridge_df=bridge_df,
-            profile_df=profile_df,
-        )
+        if show_profile:
+            esp_dr._draw_profile_view(
+                msp=msp,
+                chainages=chainages,
+                egl=egl,
+                fl=fl,
+                origin_x=origin_x,
+                origin_y=profile_origin_y,
+                datum_elev=datum_elev,
+                draw_length_mm=draw_len_mm,
+                label_width=label_width,
+                vip_df=vip_df,
+                align_res=align_res,
+                topo_res=topo_res,
+                ip_df=ip_df,
+                start_ch=start_ch,
+                bridge_df=bridge_df,
+                profile_df=profile_df,
+                max_plot_y=profile_top_y if fixed_profile else None,
+                drawing_edits=drawing_edits,
+            )
 
         # 2. 10 Data Bands (Vertical Geom, Horizontal Geom, Cut/Fill, PRL, PFL, ERL, EFL, EGL, Chainage)
-        esp_dr._draw_data_rows(
-            msp=msp,
-            chainages=chainages,
-            egl=egl,
-            fl=fl,
-            origin_x=origin_x,
-            origin_y=data_origin_y,
-            draw_length_mm=draw_len_mm,
-            label_width=label_width,
-            max_y=profile_top_y,
-            vip_df=vip_df,
-            ip_df=ip_df,
-            start_ch=start_ch,
-            profile_df=profile_df,
-            active_bands=active_bands,
-        )
+        if show_bands:
+            first_band_entity = sum(1 for _ in msp) if capture_band_entities else None
+            esp_dr._draw_data_rows(
+                msp=msp,
+                chainages=chainages,
+                egl=egl,
+                fl=fl,
+                origin_x=origin_x if bands_origin_x is None else bands_origin_x,
+                origin_y=data_origin_y,
+                draw_length_mm=draw_len_mm if bands_width is None else bands_width,
+                label_width=label_width,
+                max_y=profile_top_y,
+                vip_df=vip_df,
+                ip_df=ip_df,
+                start_ch=start_ch,
+                profile_df=profile_df,
+                active_bands=active_bands,
+                fit_text=fixed_profile,
+            )
+            if first_band_entity is not None:
+                return first_band_entity, sum(1 for _ in msp)
+        return None
 
     def _render_lsection_sheet(
         self,

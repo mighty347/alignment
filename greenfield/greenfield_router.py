@@ -517,7 +517,9 @@ def _collect_sheet_records(
 
         sheet_num = int(entry.get("sheet_index", idx))
         title = f"Sheet {sheet_num} (Km {s_ch / 1000.0:.2f} - {e_ch / 1000.0:.2f})"
-        datum_rl = _compute_sheet_datum_rl(bundle.band_points_df, s_ch, e_ch, datum_margin, datum_round)
+        datum_rl = entry.get("datum_elev")
+        if datum_rl is None:
+            datum_rl = _compute_sheet_datum_rl(bundle.band_points_df, s_ch, e_ch, datum_margin, datum_round)
 
         dxf_url = _publish_artifact(dxf_path, storage_mgr, s3_bucket, s3_prefix, request)
         pdf_url: Optional[str] = None
@@ -558,17 +560,17 @@ def _collect_sheet_records(
 def _resolve_active_template(
     repo: GreenfieldDBRepository,
     payload: Any,
-    bundle: GreenfieldVersionBundle,
+    bundle: GreenfieldDBBundle,
     context_label: str,
 ) -> Optional[Any]:
     """Resolve LSectionSheetTemplate (payload -> DB by id -> DB default) and apply dynamic bands."""
     active_template = getattr(payload, "template", None)
     if active_template and isinstance(active_template, dict):
-        try:
-            from template_models import LSectionSheetTemplate
+        # Older callers sent an id-only activeTemplate object with request styles.
+        if set(active_template) == {"id"} and not payload.template_id:
+            active_template = None
+        else:
             active_template = LSectionSheetTemplate.model_validate(active_template)
-        except Exception as t_err:
-            logger.warning("Could not model_validate payload.template (%s): %s", context_label, t_err)
 
     if not active_template:
         tpl_id = getattr(payload, "template_id", None)
@@ -599,7 +601,6 @@ def _resolve_active_template(
                         )
                     row = cur.fetchone()
                     if row:
-                        from template_models import LSectionSheetTemplate
                         active_template = LSectionSheetTemplate(
                             id=row[0],
                             name=row[1],
@@ -622,7 +623,11 @@ def _resolve_active_template(
                             context_label,
                         )
         except Exception as tpl_ex:
+            if tpl_id:
+                raise ValueError(f"Could not load saved sheet template {tpl_id}: {tpl_ex}") from tpl_ex
             logger.warning("Failed to fetch template '%s' (%s): %s", tpl_id, context_label, tpl_ex)
+        if tpl_id and active_template is None:
+            raise ValueError(f"Saved sheet template {tpl_id} was not found.")
 
     # Priority: explicit payload.custom_bands > existing template_db data_bands > Excel version band_headers
     user_bands = getattr(payload, "custom_bands", None)
@@ -630,7 +635,6 @@ def _resolve_active_template(
         user_bands = bundle.version_meta.band_headers
 
     if user_bands and active_template:
-        from template_models import DataBandItem
         new_bands: list[DataBandItem] = []
         for b in user_bands:
             if isinstance(b, dict):
@@ -638,7 +642,7 @@ def _resolve_active_template(
                 b_lbl = b.get("label") or b.get("title") or b_key
                 b_h = float(b.get("heightMm") or b.get("height_mm") or 18.0)
                 b_en = bool(b.get("enabled", True))
-                new_bands.append(DataBandItem(key=b_key, label=b_lbl, heightMm=b_h, enabled=b_en))
+                new_bands.append(DataBandItem.model_validate({**b, "key": b_key, "label": b_lbl, "heightMm": b_h, "enabled": b_en}))
             elif isinstance(b, str):
                 new_bands.append(DataBandItem(key=b.lower().replace(" ", "_"), label=b, heightMm=18.0, enabled=True))
         if new_bands:
@@ -737,6 +741,50 @@ def _resolve_greenfield_template(
     return active_template
 
 
+def _stage_greenfield_drawing(
+    payload: GreenfieldCompositeGenerateRequest,
+    bundle: GreenfieldDBBundle,
+    storage_mgr: S3StorageManager,
+    session_dir: Path,
+    temp_dir: Path,
+) -> dict[str, Any]:
+            kml_local: Optional[Path] = None
+
+            if bundle.version_meta.alignment_kml_url:
+                try:
+                    kml_suffix = Path(bundle.version_meta.alignment_kml_url.split("?")[0]).suffix or ".kml"
+                    kml_local = storage_mgr.download_file(
+                        bundle.version_meta.alignment_kml_url,
+                        temp_dir / f"alignment{kml_suffix}",
+                    )
+                except Exception as e:
+                    logger.warning("Could not download alignmentKmlUrl: %s. Will synthesize KML from coordinates.", e)
+
+            if kml_local is None or not kml_local.exists():
+                kml_local = _synthesize_kml_from_band_points(bundle.band_points_df, temp_dir / "alignment.kml")
+
+            topo_local: Optional[Path] = None
+            if bundle.version_meta.topo_kml_url:
+                topo_suffix = Path(bundle.version_meta.topo_kml_url.split("?")[0]).suffix or ".kml"
+                topo_local = storage_mgr.download_file(
+                    bundle.version_meta.topo_kml_url,
+                    temp_dir / f"topomap{topo_suffix}",
+                )
+
+            default_speed = float(BASE_CONFIG.get("railway", {}).get("design_speed", 100.0))
+            staged_paths = _stage_bundle_dataframes(bundle, temp_dir / "staged", default_speed)
+
+            return _build_greenfield_session_config(
+                base_cfg=BASE_CONFIG,
+                bundle=bundle,
+                payload=payload,
+                session_dir=session_dir,
+                staged_paths=staged_paths,
+                kml_path=kml_local,
+                topo_path=topo_local,
+            )
+
+
 def _execute_greenfield_composite_job(
     payload: GreenfieldCompositeGenerateRequest,
     job_id: str,
@@ -764,41 +812,7 @@ def _execute_greenfield_composite_job(
             )
         job_manager.emit_event(job_id, "status", {"progress_percent": 35})
         storage_mgr = _create_storage_manager(BASE_CONFIG)
-        kml_local: Optional[Path] = None
-
-        if bundle.version_meta.alignment_kml_url:
-            try:
-                kml_suffix = Path(bundle.version_meta.alignment_kml_url.split("?")[0]).suffix or ".kml"
-                kml_local = storage_mgr.download_file(
-                    bundle.version_meta.alignment_kml_url,
-                    temp_dir / f"alignment{kml_suffix}",
-                )
-            except Exception as e:
-                logger.warning("Could not download alignmentKmlUrl: %s. Will synthesize KML from coordinates.", e)
-
-        if kml_local is None or not kml_local.exists():
-            kml_local = _synthesize_kml_from_band_points(bundle.band_points_df, temp_dir / "alignment.kml")
-
-        topo_local: Optional[Path] = None
-        if bundle.version_meta.topo_kml_url:
-            topo_suffix = Path(bundle.version_meta.topo_kml_url.split("?")[0]).suffix or ".kml"
-            topo_local = storage_mgr.download_file(
-                bundle.version_meta.topo_kml_url,
-                temp_dir / f"topomap{topo_suffix}",
-            )
-
-        default_speed = float(BASE_CONFIG.get("railway", {}).get("design_speed", 100.0))
-        staged_paths = _stage_bundle_dataframes(bundle, temp_dir / "staged", default_speed)
-
-        session_cfg = _build_greenfield_session_config(
-            base_cfg=BASE_CONFIG,
-            bundle=bundle,
-            payload=payload,
-            session_dir=session_dir,
-            staged_paths=staged_paths,
-            kml_path=kml_local,
-            topo_path=topo_local,
-        )
+        session_cfg = _stage_greenfield_drawing(payload, bundle, storage_mgr, session_dir, temp_dir)
 
         # Resolve dynamic L-Section sheet layout template
         active_template = _resolve_active_template(
@@ -821,7 +835,7 @@ def _execute_greenfield_composite_job(
         s3_bucket = payload.s3_output_bucket or (
             s3_cfg.get("default_bucket") if s3_cfg.get("upload_outputs_to_s3") else None
         )
-        s3_prefix = payload.s3_output_prefix or f"greenfield/{bundle.project_meta.project_id}/{payload.version_id}"
+        s3_prefix = payload.s3_output_prefix or f"greenfield/{bundle.project_meta.project_id}/{payload.version_id}/{job_id}"
 
         db_records, sheet_items, version_dxf_url = _collect_sheet_records(
             comp_res=comp_res,
@@ -888,6 +902,24 @@ async def preview_greenfield_version(version_id: str) -> GreenfieldPreviewRespon
     )
 
 
+def _composite_preview_response(payload, composite, dxf_text: str) -> dict[str, Any]:
+    response = {"versionId": payload.version_id, "dxfContent": dxf_text}
+    if payload.preview_sheet_index is not None:
+        meta = composite.metadata["sheets"][0]
+        response["sheet"] = {
+            "index": meta["sheet_index"],
+            "count": composite.metadata["num_sheets"],
+            "startChainage": meta["start_ch"],
+            "endChainage": meta["end_ch"],
+            "widthMm": meta["paper_width_mm"],
+            "heightMm": meta["paper_height_mm"],
+            "unitsPerMm": meta["units_per_mm"],
+            "editableParts": meta.get("editable_parts", []),
+            "dataBands": meta.get("data_bands"),
+        }
+    return response
+
+
 @router.post("/preview-dxf", status_code=status.HTTP_200_OK)
 async def preview_greenfield_composite_dxf(
     payload: GreenfieldCompositeGenerateRequest,
@@ -902,48 +934,36 @@ async def preview_greenfield_composite_dxf(
     preview_id = f"preview_{uuid.uuid4().hex[:8]}"
     session_dir = OUTPUTS_DIR / preview_id
     temp_dir = TEMP_UPLOADS_DIR / preview_id
-    session_dir.mkdir(parents=True, exist_ok=True)
-    temp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         repo = _create_repository(BASE_CONFIG)
         bundle = repo.load_version_bundle(clean_version_id)
-        if not bundle.band_points_df.empty and "chainage_m" in bundle.band_points_df.columns:
+        if str(bundle.project_meta.line_type or "").strip().upper() in ("BROWNFIELD", "GAUGE_CONVERSION"):
+            # Older callers also use this route for Brownfield versions.
+            from brownfield.brownfield_models import BrownfieldCompositeGenerateRequest
+            from brownfield.brownfield_router import _render_brownfield_dxf_preview
+
+            brownfield_payload = BrownfieldCompositeGenerateRequest.model_validate(
+                {**payload.model_dump(), "version_id": clean_version_id},
+            )
+            return await asyncio.to_thread(_render_brownfield_dxf_preview, brownfield_payload, bundle)
+
+        session_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        if payload.preview_sheet_index is None and not bundle.band_points_df.empty and "chainage_m" in bundle.band_points_df.columns:
             min_ch = float(bundle.band_points_df["chainage_m"].min())
             bundle.band_points_df = bundle.band_points_df[
                 bundle.band_points_df["chainage_m"] <= (min_ch + 5000.0)
             ].copy()
 
         storage_mgr = _create_storage_manager(BASE_CONFIG)
-        kml_local: Optional[Path] = None
-        if bundle.version_meta.alignment_kml_url:
-            try:
-                kml_suffix = Path(bundle.version_meta.alignment_kml_url.split("?")[0]).suffix or ".kml"
-                kml_local = storage_mgr.download_file(
-                    bundle.version_meta.alignment_kml_url,
-                    temp_dir / f"alignment{kml_suffix}",
-                )
-            except Exception:
-                kml_local = None
-        if kml_local is None or not kml_local.exists():
-            kml_local = _synthesize_kml_from_band_points(bundle.band_points_df, temp_dir / "alignment.kml")
-
-        default_speed = float(BASE_CONFIG.get("railway", {}).get("design_speed", 100.0))
-        staged_paths = _stage_bundle_dataframes(bundle, temp_dir / "staged", default_speed)
-        session_cfg = _build_greenfield_session_config(
-            base_cfg=BASE_CONFIG,
-            bundle=bundle,
-            payload=payload,
-            session_dir=session_dir,
-            staged_paths=staged_paths,
-            kml_path=kml_local,
-            topo_path=None,
-        )
+        session_cfg = _stage_greenfield_drawing(payload, bundle, storage_mgr, session_dir, temp_dir)
         session_cfg.setdefault("drawing", {})
         session_cfg["drawing"]["generate_complete_profile"] = False
         session_cfg["drawing"]["generate_sheet_drawings"] = True
         session_cfg["drawing"]["export_pdf"] = False
-        session_cfg["drawing"]["preview_skip_sidebar"] = True
+        session_cfg["drawing"]["preview_skip_sidebar"] = payload.preview_sheet_index is None
+        session_cfg["drawing"]["preview_sheet_index"] = payload.preview_sheet_index
 
         active_template = _resolve_active_template(
             repo=repo,

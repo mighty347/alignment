@@ -10,6 +10,8 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import ezdxf
@@ -25,6 +27,7 @@ if str(_ALIGN_ROOT) not in sys.path:
     sys.path.insert(0, str(_ALIGN_ROOT))
 
 import main as gf_main
+from brownfield import brownfield_router as bf_router
 from greenfield import greenfield_router as gf_router
 from modules.esp_drawer import ESPDrawer
 from modules.greenfield_db_repository import (
@@ -319,6 +322,94 @@ def _build_bundle(
         warnings=warnings or [],
         verification_status=verification_status,
     )
+
+
+@pytest.mark.parametrize("route", ["brownfield", "greenfield"])
+def test_preview_dxf_draws_all_saved_brownfield_tracks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, route: str,
+) -> None:
+    version_id = str(uuid.uuid4())
+    bundle = _build_bundle(version_id)
+    bundle.project_meta.line_type = "BROWNFIELD"
+    bundle.project_meta.end_chainage_m = 8000.0
+    bundle.band_points_df["chainage_m"] = [0.0, 4000.0, 8000.0]
+    bundle.band_points_df["pfl_4th_m"] = [18.4, 18.9, 19.4]
+    repo = SimpleNamespace(load_version_bundle=lambda _version_id: bundle)
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    track_paths = []
+    for idx, track_type in enumerate(("EXISTING", "EXISTING", "THIRD", "FOURTH")):
+        path = tmp_path / f"track_{idx}.kml"
+        latitude = 22.0 + idx * 0.00005
+        path.write_text(
+            '<kml xmlns="http://www.opengis.net/kml/2.2"><Document><Placemark><LineString>'
+            f'<coordinates>87.5,{latitude},0 87.59,{latitude},0</coordinates>'
+            '</LineString></Placemark></Document></kml>',
+            encoding="utf-8",
+        )
+        track_paths.append(path)
+        bundle.version_meta.track_kmls.append({"trackType": track_type, "kmlUrl": str(path)})
+    bundle.version_meta.alignment_kml_url = str(track_paths[2])
+
+    monkeypatch.setattr(gf_router, "_create_repository", lambda _cfg: repo)
+    monkeypatch.setattr(bf_router, "_create_repository", lambda _cfg: repo)
+    monkeypatch.setattr(bf_router, "TemporaryDirectory", lambda **kwargs: TemporaryDirectory(dir=preview_root, **kwargs))
+    monkeypatch.setattr(bf_router, "BASE_CONFIG", {
+        **bf_router.BASE_CONFIG,
+        "osm_postgis": {"enabled": False},
+        "bridge_validation": {"enabled": False},
+    })
+    make_drawer = bf_router._create_composite_drawer
+    sheet_counts = []
+
+    def record_sheets(config: dict[str, Any], template: Any) -> Any:
+        drawer = make_drawer(config, template=template)
+        generate = drawer.generate_from_inputs
+
+        def generate_preview(**kwargs: Any) -> dict[str, Any]:
+            result = generate(**kwargs)
+            sheet_counts.append(len(result["composite_result"].dxf_paths))
+            return result
+
+        return SimpleNamespace(generate_from_inputs=generate_preview)
+
+    monkeypatch.setattr(bf_router, "_create_composite_drawer", record_sheets)
+    app = FastAPI()
+    app.include_router(bf_router.router)
+    app.include_router(gf_router.router)
+    with TestClient(app) as client:
+        response = client.post(f"/api/v1/{route}/composite/preview-dxf", json={
+            "version_id": version_id,
+            "template": {"id": "test-template", "name": "Preview template", "corridorType": "brownfield"},
+        })
+        full_sheet = client.post(f"/api/v1/{route}/composite/preview-dxf", json={
+            "version_id": version_id,
+            "preview_sheet_index": 2,
+            "template": {
+                "id": "saved-brownfield", "name": "Saved template", "corridorType": "quadrupling",
+                "sheetWidthMm": 841, "sheetHeightMm": 594,
+                "planViewport": {"x": 20, "y": 20, "w": 630, "h": 200},
+                "profileViewport": {"x": 20, "y": 225, "w": 630, "h": 180},
+                "dataBands": [{"key": "chainage", "label": "Chainage", "heightMm": 8}],
+                "sidebar": {
+                    "bandsViewport": {"x": 20, "y": 420, "w": 630, "h": 35},
+                    "boxes": [{"kind": "text", "x": 663, "y": 35, "w": 150, "h": 35, "text": "SAVED SIDEBAR"}],
+                },
+            },
+        })
+
+    assert response.status_code == 200, response.text
+    assert response.json()["versionId"] == version_id
+    drawing = ezdxf.read(io.StringIO(response.json()["dxfContent"], newline=None))
+    layers = {entity.dxf.layer for entity in drawing.modelspace()}
+    assert {"ALIGNMENT", "EXISTING_TRACK_UP", "EXISTING_TRACK_DN", "PROPOSED_4TH_TRACK", "PROFILE_4TH_TRACK"} <= layers
+    assert full_sheet.status_code == 200, full_sheet.text
+    sheet = full_sheet.json()["sheet"]
+    assert (sheet["index"], sheet["count"], sheet["widthMm"], sheet["heightMm"]) == (2, 3, 841, 594)
+    full_drawing = ezdxf.read(io.StringIO(full_sheet.json()["dxfContent"], newline=None))
+    assert any(entity.dxf.text == "SAVED SIDEBAR" for entity in full_drawing.modelspace().query("TEXT"))
+    assert sheet_counts == [1, 1]
+    assert not list(preview_root.iterdir())
 
 
 @dataclass

@@ -55,6 +55,7 @@ import geopandas as gpd
 from shapely.geometry import box
 from ezdxf import units
 from ezdxf.enums import TextEntityAlignment
+from ezdxf.fonts import fonts
 
 from modules.read_kml import AlignmentResult
 from modules.horizontal_geometry import HGeomResult
@@ -140,6 +141,7 @@ class ESPDrawer:
         self.geometry_styles = GeometryBandStyles.model_validate(drawing_cfg)
         design = getattr(getattr(self.template, "sidebar", None), "lsectionDesignOptions", None)
         self.band_design = design if isinstance(design, dict) else {}
+        self.uses_saved_layout = getattr(self.template, "saved_bands_viewport", None) is not None
         self.saved_geometry_styles = GeometryBandStyles.model_validate({
             "curveStyle": self.band_design.get("bandCurveStyle"),
             "gradientStyle": self.band_design.get("bandGradientStyle"),
@@ -567,6 +569,8 @@ class ESPDrawer:
         start_ch: float = 0.0,
         bridge_df: Optional[Any] = None,
         profile_df: Optional[pd.DataFrame] = None,
+        max_plot_y: Optional[float] = None,
+        drawing_edits: Optional[Any] = None,
     ) -> None:
         """Draw longitudinal profile: EGL, EFL, ERL, PFL, elevation grid, VIP markers.
 
@@ -601,6 +605,8 @@ class ESPDrawer:
         max_grid_elev = datum_elev + profile_max_h
         if finite_elevs:
             max_grid_elev = max(max_grid_elev, math.ceil((max(finite_elevs) + 2.0) / 5.0) * 5.0)
+        if max_plot_y is not None:
+            max_grid_elev = datum_elev + (max_plot_y - origin_y) * self.v_scale / 1000.0
         max_y = self._elev_to_y(max_grid_elev, datum_elev, origin_y)
 
         # ── Y-Axis Elevation Labels (Left Edge) ─────────────
@@ -889,6 +895,7 @@ class ESPDrawer:
             topo_res=topo_res,
             align_res=align_res,
             ip_df=ip_df,
+            drawing_edits=drawing_edits,
         )
 
         # ── Profile border box (red rectangle) ───────────────────────────
@@ -1289,6 +1296,7 @@ class ESPDrawer:
         topo_res: Optional[Any] = None,
         align_res: Optional[Any] = None,
         ip_df: Optional[pd.DataFrame] = None,
+        drawing_edits: Optional[Any] = None,
     ) -> None:
         """Render 60° slanted notation leader lines (Bridges, Culverts, Curve Transitions) matching Indian Railways standards."""
         is_brownfield = str(self.config.get("project", {}).get("mode", "")).strip().lower() == "brownfield"
@@ -1527,6 +1535,7 @@ class ESPDrawer:
         jog_idx = 0
 
         for idx, item in enumerate(visible_callouts):
+            first_entity = len(msp)
             ch = item["ch"]
             raw_cx = item["raw_cx"]
             cx = target_xs[idx]
@@ -1592,6 +1601,11 @@ class ESPDrawer:
                     ln_txt,
                     dxfattribs={"height": text_h, "rotation": text_rot, "layer": "DATA_RED", "style": "ESP_STYLE", "color": self.COL_RED},
                 ).set_placement((bx, by), align=TextEntityAlignment.TOP_LEFT)
+
+            if drawing_edits:
+                key = f"profile:{ch:.3f}:{item['label_text']}"
+                drawing_edits.add(msp, first_entity, key, item["label_text"], "callout",
+                                  anchor=(raw_cx, pfl_y), ceiling=max_y - 2.0)
 
     @staticmethod
     def _wrap_callout_lines(text: str, max_chars: int) -> list[str]:
@@ -1857,7 +1871,7 @@ class ESPDrawer:
         for i in range(n):
             x = self._ch_to_x(chainages[i], origin_x, start_ch=start_ch)
             # Safety margin at station 0 to prevent rotated text from clashing into left table frame border
-            if i == 0 and abs(x - origin_x) < 2.0:
+            if i == 0 and abs(x - origin_x) < 2.0 and not self.uses_saved_layout:
                 x = origin_x + max(2.2, text_h * 0.75)
             positions.append((i, x))
 
@@ -2709,7 +2723,7 @@ class ESPDrawer:
         cand_dict = {b["id"]: b for b in candidate_bands}
         ordered_bands: list[dict[str, Any]] = []
         previous_gradient = False
-        for t_band in (getattr(self.template, "data_bands", None) or []):
+        for template_index, t_band in enumerate(getattr(self.template, "data_bands", None) or []):
             if not getattr(t_band, "enabled", True):
                 continue
             k = getattr(t_band, "key", "").lower().replace("-", "_").replace(" ", "_")
@@ -2734,6 +2748,10 @@ class ESPDrawer:
                     b_info["height_mm"] = float(h_mm)
                 if b_info["available"]:
                     _set_geometry_style(b_info, t_band, previous_gradient)
+                if self.uses_saved_layout or b_info["available"]:
+                    b_info["template_index"] = template_index
+                    for field in ("label_color", "value_color", "accent_color", "bg_color"):
+                        b_info[field] = getattr(t_band, field, None)
                     ordered_bands.append(b_info)
                     previous_gradient = previous_gradient or mapped_id in ("vgeom", "exg_vgeom")
             else:
@@ -2745,12 +2763,21 @@ class ESPDrawer:
                     )
                     ordered_bands.append({
                         "id": "track_center" if is_track_center else "custom",
+                        "template_index": template_index,
                         "source_col": custom_col,
                         "label": lbl,
                         "color": self.COL_BLACK,
                         "is_geom": False,
                         "available": True,
                         "height_mm": float(h_mm) if (h_mm and float(h_mm) > 0) else self.row_height,
+                        **{field: getattr(t_band, field, None) for field in ("label_color", "value_color", "accent_color", "bg_color")},
+                    })
+                elif self.uses_saved_layout:
+                    ordered_bands.append({
+                        "id": "empty", "color": self.COL_BLACK, "is_geom": False, "label": lbl,
+                        "template_index": template_index,
+                        "height_mm": float(h_mm or self.row_height),
+                        **{field: getattr(t_band, field, None) for field in ("label_color", "value_color", "accent_color", "bg_color")},
                     })
         return self._split_brownfield_geometry_bands(ordered_bands, split_band_ids)
 
@@ -2850,6 +2877,7 @@ class ESPDrawer:
         start_ch: float = 0.0,
         profile_df: Optional[pd.DataFrame] = None,
         active_bands: Optional[list[dict[str, Any]]] = None,
+        fit_text: bool = False,
     ) -> None:
         """Draw L-Section data bands dynamically based on available data."""
         rh = self.row_height
@@ -2878,11 +2906,31 @@ class ESPDrawer:
 
         # ── Table frame ──────────────────────────────────────────────────────
         row_colors = [b["color"] for b in active_bands]
+        if fit_text:
+            for i, band in enumerate(active_bands):
+                rgb = self._template_rgb(band.get("bg_color"))
+                if rgb is not None:
+                    left, right = origin_x - label_width, origin_x + draw_length_mm
+                    top, bottom = origin_y - cum_offsets[i], origin_y - cum_offsets[i + 1]
+                    msp.add_solid([(left, bottom), (right, bottom), (left, top), (right, top)],
+                                  dxfattribs={"layer": "DATA_BORDER"}).rgb = rgb
         self._draw_table_frame(msp, origin_x, origin_y, draw_length_mm, num_rows, label_width, row_colors=row_colors, row_heights=row_heights)
 
         # ── Label column ─────────────────────────────────────────────────────
         labels = [(b["label"], b["color"]) for b in active_bands]
-        self._draw_label_column(msp, origin_x, origin_y, labels, label_width, row_heights=row_heights)
+        if fit_text:
+            font = fonts.make_font(msp.doc.styles.get("ESP_STYLE").dxf.font, 1.0)
+            for i, (label, color) in enumerate(labels):
+                cy = origin_y - (cum_offsets[i] + cum_offsets[i + 1]) / 2.0
+                label_entity = msp.add_text(label, dxfattribs={
+                    "height": 2.0, "layer": "DATA_BORDER", "style": "ESP_STYLE", "color": color,
+                }).set_placement((origin_x - label_width / 2.0, cy), align=TextEntityAlignment.MIDDLE_CENTER)
+                self._fit_template_text(label_entity, font, label_width, row_heights[i], label)
+                rgb = self._template_rgb(active_bands[i].get("label_color") or self.band_design.get("bandLabelColor"))
+                if rgb is not None:
+                    label_entity.rgb = rgb
+        else:
+            self._draw_label_column(msp, origin_x, origin_y, labels, label_width, row_heights=row_heights)
 
         # ── Build 20m interval grid for non-chainage data bands & ticks ─────
         tick_step_m = 20.0
@@ -2950,6 +2998,7 @@ class ESPDrawer:
 
         # ── Render active band contents ──────────────────────────────────────
         for r_idx, band in enumerate(active_bands):
+            first_entity = len(msp) if fit_text else 0
             b_id = band["id"]
             row_top_y = origin_y - cum_offsets[r_idx]
             row_bot_y = origin_y - cum_offsets[r_idx + 1]
@@ -3037,7 +3086,7 @@ class ESPDrawer:
                     if idx >= len(ch_display):
                         continue
                     c = ch_display[idx]
-                    ch_str = self._format_chainage(c)
+                    ch_str = self._format_chainage(c).removeprefix("CH-") if fit_text else self._format_chainage(c)
                     txt = msp.add_text(
                         ch_str,
                         dxfattribs={
@@ -3052,7 +3101,7 @@ class ESPDrawer:
 
                     # Draw KM Post milestone symbol hanging BELOW the bottom chainage line
                     is_whole_km = (abs(c % 1000.0) < 1.0) or (abs(c % 1000.0 - 1000.0) < 1.0)
-                    if is_whole_km:
+                    if is_whole_km and not fit_text:
                         km_val = int(round(c / 1000.0))
                         self._draw_km_milestone_symbol(
                             msp=msp,
@@ -3072,6 +3121,63 @@ class ESPDrawer:
                     color=band["color"],
                     start_ch=start_ch,
                 )
+
+            if fit_text:
+                row_entities = list(msp)[first_entity:]
+                value_color = self._template_rgb(band.get("value_color"))
+                accent_color = self._template_rgb(band.get("accent_color"))
+                if b_id in ("vgeom", "exg_vgeom", "hgeom", "exg_hgeom"):
+                    for entity in row_entities:
+                        rgb = value_color if entity.dxftype() in ("TEXT", "MTEXT") else accent_color
+                        if rgb is not None:
+                            entity.rgb = rgb
+                    continue
+                texts = []
+                for entity in row_entities:
+                    if entity.dxftype() != "TEXT":
+                        continue
+                    if texts and entity.dxf.align_point.x - texts[-1].dxf.align_point.x < 2.5:
+                        msp.delete_entity(entity)
+                        continue
+                    texts.append(entity)
+                horizontal = self.band_design.get("valueOrientation") == "horizontal"
+                cell_edges = [origin_x]
+                cell_edges.extend((a.dxf.align_point.x + b.dxf.align_point.x) / 2.0 for a, b in zip(texts, texts[1:]))
+                cell_edges.append(origin_x + draw_length_mm)
+                half_cell = max(2.0, 10000.0 / self.h_scale)
+                for i, entity in enumerate(texts):
+                    station_x = entity.dxf.align_point.x
+                    left = max(cell_edges[i], station_x - half_cell)
+                    right = min(cell_edges[i + 1], station_x + half_cell)
+                    x = (left + right) / 2.0
+                    entity.dxf.rotation = 0 if horizontal else 90
+                    entity.set_placement((x, row_cy), align=TextEntityAlignment.MIDDLE_CENTER)
+                    requested_size = self.band_design.get("valueFontMm")
+                    if isinstance(requested_size, (float, int)) and requested_size > 0:
+                        entity.dxf.height = requested_size
+                    self._fit_template_text(entity, font, right - left, row_h_cur, band["label"])
+                    if value_color is not None:
+                        entity.rgb = value_color
+
+    @staticmethod
+    def _template_rgb(value: Optional[str]) -> Optional[tuple[int, int, int]]:
+        if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+            return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
+        return None
+
+    @staticmethod
+    def _fit_template_text(entity, font, width: float, height: float, band_label: str) -> None:
+        """Fit the actual glyph run inside its cell in paper millimetres."""
+        if abs(entity.dxf.rotation) == 90:
+            width, height = height, width
+        width, height = width * 0.9, height * 0.9
+        advance = max(0.01, font.text_width(entity.dxf.text))
+        glyph_height = max(1.0, font.measurements.total_height)
+        size = min(entity.dxf.height, height / glyph_height, width / (advance * 0.55))
+        if size < 0.75:
+            raise ValueError(f'Band "{band_label}" has insufficient space for readable text. Adjust the row height, text size or scale.')
+        entity.dxf.height = size
+        entity.dxf.width = min(1.0, width / (advance * size))
 
 
 

@@ -150,6 +150,7 @@ class ProfileViewportConfig(GeometryBandStyles):
     v_scale: float = Field(500.0, alias="vScale", description="Profile vertical scale (e.g. 500 for 1:500)")
     datum_round_step_m: float = Field(5.0, alias="datumRoundStepM", description="Datum level rounding step in meters (e.g. 5.0m)")
     datum_clearance_m: float = Field(20.0, alias="datumClearanceM", description="Buffer clearance below lowest EGL in meters")
+    custom_datum_m: Optional[float] = Field(None, alias="customDatumM", allow_inf_nan=False)
 
     @field_validator("w", "h", "h_scale", "v_scale", "datum_round_step_m")
     @classmethod
@@ -190,6 +191,10 @@ class DataBandItem(BandRenderStyle):
     enabled: bool = Field(True, description="Whether this band is actively rendered on the sheet")
     source_type: Optional[str] = Field(None, alias="sourceType")
     track_type: Optional[str] = Field(None, alias="trackType")
+    label_color: Optional[str] = Field(None, alias="labelColor")
+    value_color: Optional[str] = Field(None, alias="valueColor")
+    accent_color: Optional[str] = Field(None, alias="accentColor")
+    bg_color: Optional[str] = Field(None, alias="bgColor")
 
     @field_validator("height_mm")
     @classmethod
@@ -239,6 +244,21 @@ class SidebarConfig(BaseModel):
     curve_schedule: Optional[SidebarRect] = Field(default=None, alias="curveSchedule")
     bridge_schedule: Optional[SidebarRect] = Field(default=None, alias="bridgeSchedule")
     title_block: SidebarTitleBlock = Field(default_factory=SidebarTitleBlock, alias="titleBlock")
+    bands_viewport: Optional[SidebarRect] = Field(None, alias="bandsViewport")
+    label_column_width_mm: float = Field(35.0, alias="labelColumnWidthMm", gt=0, allow_inf_nan=False)
+    drawing_dxf: Optional[str] = Field(None, alias="drawingDxf")
+    preview_edits: Dict[str, "SheetDrawingEdit"] = Field(default_factory=dict, alias="previewEdits")
+
+
+class SheetDrawingEdit(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    dx_mm: float = Field(0.0, alias="dxMm", allow_inf_nan=False)
+    dy_mm: float = Field(0.0, alias="dyMm", allow_inf_nan=False)
+    hidden: bool = False
+    text: Dict[str, str] = Field(default_factory=dict)
+    column_widths_mm: Dict[int, float] = Field(default_factory=dict, alias="columnWidthsMm")
+    row_heights_mm: Dict[int, float] = Field(default_factory=dict, alias="rowHeightsMm")
 
 
 class LSectionSheetTemplate(GeometryBandStyles):
@@ -324,22 +344,45 @@ class LSectionSheetTemplate(GeometryBandStyles):
                 f"profile_viewport top ({self.profile_viewport.y} mm)"
             )
 
+        bands = self.saved_bands_viewport
         total_bands_h = self.calculate_total_bands_height_mm()
+        if bands is not None:
+            if (
+                bands.x < 0 or bands.y < profile_bottom - 1e-3
+                or bands.w <= self.sidebar.label_column_width_mm or bands.h <= 0
+                or bands.x + bands.w > self.sheet_width_mm + 1e-3
+                or bands.y + bands.h > self.sheet_height_mm + 1e-3
+            ):
+                raise ValueError("The data bands rectangle must fit below the profile on the saved sheet.")
+            bands_removed = self.sidebar.preview_edits.get("view:hydraulic")
+            if total_bands_h > bands.h + 1e-3 and not (bands_removed and bands_removed.hidden):
+                raise ValueError(f"Data bands need {total_bands_h - bands.h:.1f} mm more space on the fixed sheet.")
+            return self
+
         required_height_mm = profile_bottom + total_bands_h
         if (
             total_bands_h > 0
             and required_height_mm > self.sheet_height_mm
             and not (info.context or {}).get("fit_bands_on_render")
         ):
-            if self.corridor_type.strip().lower() == "greenfield":
-                self.sheet_height_mm = required_height_mm
-            else:
-                raise ValueError(
-                    f"profile_viewport + enabled data_bands ({required_height_mm} mm) "
-                    f"exceeds sheet height ({self.sheet_height_mm} mm)"
-                )
+            raise ValueError(
+                f"profile_viewport + enabled data_bands ({required_height_mm} mm) "
+                f"exceeds sheet height ({self.sheet_height_mm} mm)"
+            )
 
         return self
+
+    @property
+    def saved_bands_viewport(self) -> Optional[SidebarRect]:
+        if self.sidebar.bands_viewport is not None:
+            return self.sidebar.bands_viewport
+        for box in getattr(self.sidebar, "boxes", None) or []:
+            if isinstance(box, dict) and (
+                box.get("id") in ("box-bands", "box-wr-bands")
+                or box.get("sectionKey") == "hydraulic" and box.get("kind") == "table"
+            ):
+                return SidebarRect.model_validate(box)
+        return None
 
     def get_enabled_bands(self) -> List[DataBandItem]:
         """Return only actively enabled data bands."""
